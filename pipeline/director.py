@@ -84,8 +84,8 @@ Return STRICT, VALID JSON ONLY (no markdown fences, no commentary) matching this
 
 RULES:
 - hook_text: concise 3-6 word educational hook badge (<= 42 chars) summarizing the opening point.
-- cleaned_captions: timestamp-aligned phrases strictly inside the audio duration in the requested caption_language:
-  * "tanglish": clean, natural Romanized Tamil + English (e.g., "Market open aagumbothu liquidity sweep paarunga").
+- cleaned_captions: timestamp-aligned short beats (2-4 words, <= 22 chars per line, <= 2.6s duration, no overlap) strictly inside the audio duration in the requested caption_language:
+  * "tanglish": LATIN/ASCII LETTERS ONLY — STRICTLY FORBID ANY TAMIL UNICODE SCRIPT (U+0B80-U+0BFF). Write clean, natural Romanized Tamil + English (e.g., "Market open aagumbothu liquidity sweep paarunga").
   * "english": clean natural English translation/subtitles preserving trading acronyms.
   * "tamil": natural Tamil Unicode script preserving English trading acronyms (ICT, SMC, FVG, XAUUSD, SL, TP).
 - zooms: scale MUST be between 1.08 and 1.15. Keep durations 2-4 seconds on key points.
@@ -296,7 +296,7 @@ def sanitize_edit_plan(
     for item in raw_plan.get("cleaned_captions") or []:
         if not isinstance(item, dict):
             continue
-        text = str(item.get("text") or "").strip()
+        text = captions.sanitize_caption_text(str(item.get("text") or ""), caption_language=lang)
         if not text:
             continue
         s = _clamp_time(item.get("start"), max_dur)
@@ -307,8 +307,10 @@ def sanitize_edit_plan(
         if isinstance(item.get("words"), list) and item["words"]:
             cap_entry["words"] = item["words"]
         cleaned_caps.append(cap_entry)
-    if not cleaned_caps:
-        cleaned_caps = fallback_caps
+    cleaned_caps = captions.clamp_and_sanitize_phrases(
+        cleaned_caps if cleaned_caps else fallback_caps,
+        caption_language=lang,
+    )
 
     retake_cuts: list[dict[str, Any]] = []
     for item in raw_plan.get("retake_cuts") or []:

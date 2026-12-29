@@ -15,14 +15,14 @@ STYLES: dict[str, dict[str, Any]] = {
         "description": "Clean educational trading breakdown with top-zone disclaimer.",
         "silence": {
             "noise_db": -32.0,
-            "min_silence": 0.35,
-            "pad": 0.08,
+            "min_silence": 0.80,
+            "pad": 0.18,
         },
         "captions": {
             "uppercase": False,
             "max_words_per_line": 4,
             "highlight_color": "&H0000E5FF&",  # crisp cyan/yellow accent
-            "font_size": 58,
+            "font_size": 50,
         },
         "video_grade": "",
         "show_disclaimer": True,
@@ -34,14 +34,14 @@ STYLES: dict[str, dict[str, Any]] = {
         "description": "Punchy pacing, bold uppercase captions, vibrant contrast grade.",
         "silence": {
             "noise_db": -30.0,
-            "min_silence": 0.28,
-            "pad": 0.06,
+            "min_silence": 0.55,
+            "pad": 0.15,
         },
         "captions": {
             "uppercase": True,
             "max_words_per_line": 3,
             "highlight_color": "&H0000D7FF&",  # energetic gold
-            "font_size": 66,
+            "font_size": 54,
         },
         "video_grade": "eq=contrast=1.06:saturation=1.12",
         "show_disclaimer": False,
@@ -53,14 +53,14 @@ STYLES: dict[str, dict[str, Any]] = {
         "description": "Serious, reality-check, reflective tone with muted vignette grade.",
         "silence": {
             "noise_db": -35.0,
-            "min_silence": 0.80,
-            "pad": 0.16,
+            "min_silence": 1.00,
+            "pad": 0.22,
         },
         "captions": {
             "uppercase": False,
             "max_words_per_line": 4,
             "highlight_color": "&H00E0E0E0&",  # subtle soft silver
-            "font_size": 56,
+            "font_size": 48,
         },
         "video_grade": "eq=contrast=1.05:saturation=0.78,vignette=PI/5",
         "show_disclaimer": False,
@@ -72,14 +72,14 @@ STYLES: dict[str, dict[str, Any]] = {
         "description": "Tight, clean commentary pacing for quick market or news updates.",
         "silence": {
             "noise_db": -32.0,
-            "min_silence": 0.32,
-            "pad": 0.07,
+            "min_silence": 0.65,
+            "pad": 0.16,
         },
         "captions": {
             "uppercase": True,
             "max_words_per_line": 4,
             "highlight_color": "&H00FFCC00&",  # bright cool cyan
-            "font_size": 60,
+            "font_size": 52,
         },
         "video_grade": "",
         "show_disclaimer": False,
@@ -91,14 +91,14 @@ STYLES: dict[str, dict[str, Any]] = {
         "description": "Natural gentle pacing suited for podcasts and long-form dialogue.",
         "silence": {
             "noise_db": -36.0,
-            "min_silence": 1.20,
+            "min_silence": 0.90,
             "pad": 0.20,
         },
         "captions": {
             "uppercase": False,
-            "max_words_per_line": 5,
+            "max_words_per_line": 4,
             "highlight_color": "&H0000E5FF&",
-            "font_size": 54,
+            "font_size": 48,
         },
         "video_grade": "",
         "show_disclaimer": False,

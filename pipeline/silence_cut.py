@@ -9,9 +9,15 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-DENOISE_FILTER = "highpass=f=85,lowpass=f=12000,afftdn=nf=-25"
+DENOISE_FILTER = (
+    "highpass=f=115:p=2,lowpass=f=10000,"
+    "afftdn=nr=18:nf=-28:tn=1,"
+    "agate=threshold=0.015:ratio=2.5:attack=15:release=180:range=0.25"
+)
 ADAPTIVE_NOISE_MIN_DB = -38.0
 ADAPTIVE_NOISE_MAX_DB = -22.0
+LONG_PAUSE_BREATH_THRESHOLD_S = 1.0
+MIN_LONG_PAUSE_CUSHION_S = 0.18
 
 PROFILES: dict[str, dict[str, float]] = {
     "short_form": {
@@ -118,20 +124,26 @@ def silences_to_keep_intervals(
     if not clamped_silences:
         return [(0.0, round(duration, 4))]
 
-    raw_keeps: list[tuple[float, float]] = []
+    raw_keeps: list[tuple[float, float, float, float]] = []
     cursor = 0.0
+    prev_sil_dur = 0.0
     for s_start, s_end in clamped_silences:
+        sil_dur = s_end - s_start
         if s_start > cursor:
-            raw_keeps.append((cursor, s_start))
+            raw_keeps.append((cursor, s_start, prev_sil_dur, sil_dur))
         cursor = max(cursor, s_end)
+        prev_sil_dur = sil_dur
     if cursor < duration:
-        raw_keeps.append((cursor, duration))
+        raw_keeps.append((cursor, duration, prev_sil_dur, 0.0))
 
     pad_val = max(0.0, float(pad))
-    padded = [
-        (max(0.0, start - pad_val), min(duration, end + pad_val))
-        for start, end in raw_keeps
-    ]
+    padded: list[tuple[float, float]] = []
+    for start, end, left_sil, right_sil in raw_keeps:
+        # Preserve a natural breath cushion (>=0.18s) when trimming long pauses >1.0s
+        left_pad = max(pad_val, MIN_LONG_PAUSE_CUSHION_S) if left_sil > LONG_PAUSE_BREATH_THRESHOLD_S else pad_val
+        right_pad = max(pad_val, MIN_LONG_PAUSE_CUSHION_S) if right_sil > LONG_PAUSE_BREATH_THRESHOLD_S else pad_val
+        padded.append((max(0.0, start - left_pad), min(duration, end + right_pad)))
+
     merged_keeps = merge_intervals(padded)
     return [
         (round(s, 4), round(e, 4))

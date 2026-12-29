@@ -8,6 +8,7 @@ import importlib.util
 import json
 import shutil
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -17,6 +18,18 @@ from pipeline import broll, captions, director, ingest, qc, render, silence_cut,
 DEFAULT_DISCLAIMER = "Educational commentary only. Not financial advice."
 FORMAT_CHOICES = ("reel_9x16", "yt_short", "yt_talk", "all")
 DEFAULT_FORMATS_ARG = "reel_9x16"
+
+
+def format_timing_line(timings: dict[str, float]) -> str:
+    """Format compact single-line stage wall-clock timings for stdout and reports."""
+    return (
+        f"[timing] silence={timings.get('silence', 0.0):.1f}s "
+        f"captions={timings.get('captions', 0.0):.1f}s "
+        f"director={timings.get('director', 0.0):.1f}s "
+        f"render={timings.get('render', 0.0):.1f}s "
+        f"qc={timings.get('qc', 0.0):.1f}s "
+        f"total={timings.get('total', 0.0):.1f}s"
+    )
 
 
 def load_spec(spec_path: str | Path) -> dict[str, Any]:
@@ -90,6 +103,8 @@ def write_report(
     formats_label: str = DEFAULT_FORMATS_ARG,
     silence_stats: list[dict[str, Any]] | None = None,
     caption_versions: dict[str, str] | None = None,
+    suspect_repeats: list[dict[str, Any]] | None = None,
+    timings: dict[str, float] | None = None,
 ) -> None:
     report_path.parent.mkdir(parents=True, exist_ok=True)
     status = "DRY_RUN" if dry_run else ("BLOCKED" if blocked else "OK")
@@ -111,6 +126,9 @@ def write_report(
         f"- **Source:** `{source_desc}`",
         f"- **SFX Mixing:** {sfx_note or 'Skipped'}",
         f"- **Background Music:** {music_note or 'Skipped'}",
+        "",
+        "## Timing",
+        f"- `{format_timing_line(timings or {})}`" if timings else "- Not measured (dry-run).",
         "",
         "## Media Probe",
     ]
@@ -141,6 +159,7 @@ def write_report(
         plan_path = edit_plan_summary.get("path") or "(in-memory preview)"
         lines.extend([
             f"- **Planner:** `{plan.get('planner', 'local_fallback')}` (`{plan.get('model', 'n/a')}`)",
+            f"- **Cleaned Captions Count:** `{len(plan.get('cleaned_captions') or [])}`",
             f"- **Edit Plan JSON:** `{plan_path}`",
             f"- **Note:** {plan.get('note', '')}",
             f"- **Counts:** zooms={len(plan.get('zooms') or [])}, "
@@ -168,6 +187,12 @@ def write_report(
         lines.extend(f"- `{p}`" for p in caption_files)
     elif not words_json_path and not caption_versions:
         lines.append("- None generated.")
+    if suspect_repeats:
+        lines.append(f"- **Suspect Repeated Segments ({len(suspect_repeats)}):**")
+        for rep in suspect_repeats:
+            lines.append(
+                f"  - `\"{rep['text']}\"` at `{rep['prev_start']}s` and `{rep['start']}s` (gap=`{rep['gap']}s`)"
+            )
 
     lines.extend(["", "## B-Roll & AI Visual Assets"])
     if broll_assets:
@@ -513,10 +538,16 @@ def run_batch(
     has_audio = bool(probe_meta["has_audio"])
 
     # Extract denoised WAV once BEFORE silence detection so room/fan hum doesn't block pause cuts
+    run_t0 = time.perf_counter()
+    timings: dict[str, float] = {"silence": 0.0, "captions": 0.0, "director": 0.0, "render": 0.0, "qc": 0.0, "total": 0.0}
+    suspect_repeats: list[dict[str, Any]] = []
+
     silence_media = source_media
     if has_audio:
+        t0 = time.perf_counter()
         denoised_wav_path = Path(tmp_dir) / "audio" / f"{episode_id}_denoised.wav"
         dw_res = silence_cut.extract_denoised_wav(source_media, denoised_wav_path)
+        timings["silence"] += time.perf_counter() - t0
         if dw_res["ok"] and dw_res.get("wav_path"):
             silence_media = dw_res["wav_path"]
             print(f"[silence] Extracted denoised WAV for pause detection: {silence_media}")
@@ -559,6 +590,7 @@ def run_batch(
         profile_name = _profile_for_format(fmt, mode=mode)
         if profile_name not in edl_cache:
             if has_audio:
+                t0 = time.perf_counter()
                 sc_res = silence_cut.detect_silences(
                     media_path=silence_media,
                     total_duration=duration,
@@ -567,6 +599,7 @@ def run_batch(
                     profile_override=silence_override,
                     adaptive=True,
                 )
+                timings["silence"] += time.perf_counter() - t0
                 if not sc_res["ok"]:
                     blocked.extend(sc_res["blocked"])
                     outputs.append({"format": fmt, "path": "", "status": "blocked"})
@@ -613,8 +646,9 @@ def run_batch(
         orient = "vertical" if fmt in render.CAPTION_BURN_FORMATS else "landscape"
         w, h = render.FORMAT_DIMENSIONS[fmt]
 
-        # Render clean intermediate base segments (disclaimer is burned once in post-pass after zooms/overlays)
+        # Render clean silence-cut, denoised, micro-faded CFR 30fps base video (0.0 -> kept_duration)
         base_target = Path(tmp_dir) / "segments" / fmt / "base_concat.mp4"
+        t0 = time.perf_counter()
         ren_res = render.render_format(
             source_path=source_media,
             keep_intervals=keep_intervals,
@@ -629,6 +663,7 @@ def run_batch(
             video_grade=video_grade,
             fps=render.TARGET_FPS,
         )
+        timings["render"] += time.perf_counter() - t0
         for w_msg in ren_res["warnings"]:
             if w_msg not in warnings:
                 warnings.append(w_msg)
@@ -637,8 +672,9 @@ def run_batch(
             outputs.append({"format": fmt, "path": str(out_file), "status": "blocked"})
             continue
 
-        # Run Whisper (small, CPU int8, auto-detect) on float32 NumPy array loaded from trimmed denoised WAV
+        # Strictly transcribe base_target (already silence-cut & denoised 0.0 -> kept_duration timeline!)
         if has_audio and profile_name not in captions_cache:
+            t0 = time.perf_counter()
             cap_res = captions.generate_captions(
                 trimmed_media_path=base_target,
                 out_dir=ep_out_dir,
@@ -651,10 +687,12 @@ def run_batch(
                 uppercase=bool(cap_style["uppercase"]),
                 caption_language=cap_lang,
                 episode_id=episode_id,
-                denoise_audio=False,  # base_target already denoised with UNIVERSAL_AUDIO_FILTER
+                denoise_audio=False,  # base_target already cleaned with UNIVERSAL_AUDIO_FILTER
             )
+            timings["captions"] += time.perf_counter() - t0
             captions_cache[profile_name] = cap_res
             caption_versions = cap_res.get("versions")
+            suspect_repeats = list(cap_res.get("suspect_repeats") or [])
             warnings.extend(cap_res.get("warnings") or [])
             if cap_res["ok"]:
                 detected_language = str(cap_res.get("detected_language") or "unknown")
@@ -667,9 +705,11 @@ def run_batch(
                     caption_files.append(cap_res["ass_path"])
                 caption_line_count = int(cap_res.get("caption_line_count") or 0)
                 dialogue_count = int(cap_res.get("dialogue_count") or 0)
+                last_end = max((p["end"] for p in (cap_res.get("phrases") or [])), default=0.0)
                 print(
-                    f"[captions] ok=True detected={detected_language} ({language_probability:.2f}) "
-                    f"lines={caption_line_count} dialogue={dialogue_count} font='{cap_font}'"
+                    f"[captions] ok=True source=silence_cut({kept_duration:.1f}s) last_end={last_end:.1f}s "
+                    f"detected={detected_language} ({language_probability:.2f}) "
+                    f"lines={caption_line_count} dialogue={dialogue_count} repeats={len(suspect_repeats)} font='{cap_font}'"
                 )
             else:
                 blocked.extend(cap_res.get("blocked") or [])
@@ -679,6 +719,7 @@ def run_batch(
         # Run bilingual AI Director (Gemini REST + ListModels 404 retry + deterministic ₹0 local fallback)
         if profile_name not in director_cache:
             words_data = (captions_cache.get(profile_name) or {}).get("words_data")
+            t0 = time.perf_counter()
             plan_res = director.create_edit_plan(
                 words_data=words_data,
                 episode_id=episode_id,
@@ -687,25 +728,29 @@ def run_batch(
                 duration=kept_duration,
                 out_dir=ep_out_dir,
             )
+            timings["director"] += time.perf_counter() - t0
             director_cache[profile_name] = plan_res
             warnings.extend(plan_res.get("warnings") or [])
             plan_obj = plan_res["edit_plan"]
             edit_plan_summary = {"plan": plan_obj, "path": plan_res.get("edit_plan_path") or ""}
+            cleaned_caps = plan_obj.get("cleaned_captions") or []
             print(
                 f"[director] planner={plan_obj.get('planner')} model={plan_obj.get('model')} "
+                f"cleaned_captions={len(cleaned_caps)} "
                 f"zooms={len(plan_obj.get('zooms') or [])} visuals={len(plan_obj.get('visual_cues') or [])} "
                 f"callouts={len(plan_obj.get('callouts') or [])} sfx={len(plan_obj.get('sfx_cues') or [])} "
                 f"note={str(plan_obj.get('note') or '')[:140]}"
             )
 
-            # Rebuild SRT/ASS from AI Director's cleaned_captions so Tanglish/English/Tamil fixes are burned in
-            cleaned_caps = plan_obj.get("cleaned_captions") or []
+            # Rebuild SRT/ASS from AI Director's cleaned_captions with transliteration + clamping + wrapping
             if cleaned_caps:
                 cleaned_phrases = captions.cleaned_captions_to_phrases(
                     cleaned_caps,
                     max_words=int(cap_style["max_words_per_line"]),
+                    caption_language=cap_lang,
                 )
                 if cleaned_phrases:
+                    suspect_repeats = captions.detect_suspect_repeats(cleaned_phrases)
                     srt_p, ass_p = captions.save_captions_files(
                         cleaned_phrases,
                         out_dir=ep_out_dir,
@@ -770,9 +815,29 @@ def run_batch(
             if c_res.get("ok") and c_res.get("phrases") and c_res.get("ass_path"):
                 ass_to_burn = c_res["ass_path"]
 
+        t0 = time.perf_counter()
+        # Fast segment-level static crop+scale zooms (zero slow talking-head zoompan)
+        post_input_video = base_target
+        if zooms:
+            zoomed_target = Path(tmp_dir) / "segments" / fmt / "zoomed_concat.mp4"
+            z_res = render.apply_segment_zooms(
+                base_video_path=base_target,
+                output_path=zoomed_target,
+                format_name=fmt,
+                zooms=zooms,
+                total_duration=kept_duration,
+                tmp_dir=tmp_dir,
+                has_audio=has_audio,
+                fps=render.TARGET_FPS,
+            )
+            if z_res["ok"] and not z_res.get("skipped"):
+                post_input_video = zoomed_target
+            elif not z_res["ok"]:
+                blocked.extend(z_res["blocked"])
+                warnings.append(f"Skipped fast segment zooms for {fmt} after FFmpeg error.")
+
         need_post_pass = (
             bool(fmt_overlays)
-            or bool(zooms)
             or bool(callouts)
             or bool(ass_to_burn)
             or bool(disclaimer.strip())
@@ -781,14 +846,13 @@ def run_batch(
         )
         if need_post_pass:
             ov_res = render.apply_post_overlays(
-                base_video_path=base_target,
+                base_video_path=post_input_video,
                 output_path=out_file,
                 format_name=fmt,
                 broll_overlays=fmt_overlays,
                 ass_path=ass_to_burn,
                 disclaimer=disclaimer,
                 font_path=font_path,
-                zooms=zooms,
                 callouts=callouts,
                 has_audio=has_audio,
                 fps=render.TARGET_FPS,
@@ -798,11 +862,11 @@ def run_batch(
             if not ov_res["ok"]:
                 blocked.extend(ov_res["blocked"])
                 out_file.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(base_target, out_file)
+                shutil.copy2(post_input_video, out_file)
                 warnings.append(f"Used base concat output for {fmt} after overlay/caption failure.")
         else:
             out_file.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(base_target, out_file)
+            shutil.copy2(post_input_video, out_file)
 
         # Optional SFX mixing at edit_plan sfx_cues (-14dB adelay)
         if has_audio and sfx_cues and sfx_map:
@@ -831,10 +895,12 @@ def run_batch(
                 blocked.extend(mix_res["blocked"])
                 shutil.copy2(pre_music, out_file)
                 warnings.append(f"Skipped music mix for {fmt} after FFmpeg error.")
+        timings["render"] += time.perf_counter() - t0
 
         outputs.append({"format": fmt, "path": str(out_file), "status": "rendered"})
 
         # Automated QC + lightweight 4x2 phone preview contact sheet
+        t0 = time.perf_counter()
         preview_png = ep_out_dir / f"{episode_id}_{fmt}_preview.png"
         qc_res = qc.run_qc_and_preview(
             video_path=out_file,
@@ -842,8 +908,12 @@ def run_batch(
             preview_png=preview_png,
             expected_audio=has_audio,
         )
+        timings["qc"] += time.perf_counter() - t0
         blocked.extend(qc_res.pop("blocked", []))
         qc_results.append(qc_res)
+
+    timings["total"] = time.perf_counter() - run_t0
+    print(format_timing_line(timings))
 
     write_report(
         report_path, episode_id, title, mode, False, source_desc, probe_meta,
@@ -854,7 +924,8 @@ def run_batch(
         caption_line_count=caption_line_count, dialogue_count=dialogue_count,
         words_json_path=words_json_path, edit_plan_summary=edit_plan_summary,
         formats_label=formats_label, silence_stats=silence_stats,
-        caption_versions=caption_versions,
+        caption_versions=caption_versions, suspect_repeats=suspect_repeats,
+        timings=timings,
     )
     write_status(
         Path(status_path), episode_id, mode, False, outputs, qc_results,

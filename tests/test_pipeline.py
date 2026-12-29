@@ -14,8 +14,10 @@ import run_batch
 from pipeline import broll, captions, director, ingest, qc, render, silence_cut, styles, visual_generator
 
 EXPECTED_UNIVERSAL_AF = (
-    "highpass=f=85,lowpass=f=12000,afftdn=nf=-25,"
-    "acompressor=threshold=-18dB:ratio=3:attack=10:release=120,"
+    "highpass=f=115:p=2,lowpass=f=10000,"
+    "afftdn=nr=18:nf=-28:tn=1,"
+    "agate=threshold=0.015:ratio=2.5:attack=15:release=180:range=0.25,"
+    "acompressor=threshold=-20dB:ratio=2.2:attack=12:release=150:makeup=1.5,"
     "loudnorm=I=-14:TP=-1.5:LRA=11"
 )
 
@@ -280,7 +282,7 @@ class TestRenderBuilders(unittest.TestCase):
             font_path="/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         )
         joined = " ".join(cmd)
-        self.assertIn("zoompan=z='if(between(on/30,2.000,4.000),1.120,1.0)'", joined)
+        self.assertNotIn("zoompan=", joined)  # fast segment-level static crop+scale replaces talking-head zoompan
         self.assertIn("scale=1080:806", joined)  # split_top 42% band
         self.assertIn("scale=388:388", joined)   # pip square card
         self.assertIn("overlay=x=W-w-50:y=220", joined)
@@ -351,13 +353,13 @@ class TestCaptions(unittest.TestCase):
         phrases = captions.group_segments_into_phrases(segments, max_words=4)
         self.assertGreaterEqual(len(phrases), 2)
         for p in phrases:
-            self.assertLessEqual(len(p["text"].split()), 5)
+            self.assertLessEqual(len(p["text"].split()), 4)
 
         srt = captions.phrases_to_srt(phrases)
         self.assertIn("00:00:00,000 -->", srt)
         self.assertIn("aagumbothu", srt)
 
-        # Force tiny margins and confirm safe-zone clamping enforces bottom>=300, top>=180, sides>=70
+        # Force tiny margins and confirm safe-zone clamping enforces bottom>=300, top>=180, sides>=80
         ass_tanglish = captions.phrases_to_ass(
             phrases,
             margin_left=10,
@@ -368,9 +370,10 @@ class TestCaptions(unittest.TestCase):
         )
         self.assertIn("PlayResX: 1080", ass_tanglish)
         self.assertIn("PlayResY: 1920", ass_tanglish)
+        self.assertIn("WrapStyle: 0", ass_tanglish)
         self.assertIn("Style: MobileSafe,DejaVu Sans,", ass_tanglish)
-        self.assertIn("SafeZone Top>=180 Bottom>=300 Left>=70 Right>=70", ass_tanglish)
-        self.assertIn(",70,70,300,1", ass_tanglish)
+        self.assertIn("SafeZone Top>=180 Bottom>=300 Left>=80 Right>=80", ass_tanglish)
+        self.assertIn(",80,80,300,1", ass_tanglish)
         self.assertIn("Dialogue: 0,0:00:00.00,", ass_tanglish)
         self.assertIn(r"\t(\fscx112\fscy112)", ass_tanglish)
         self.assertIn(r"{\r}", ass_tanglish)
@@ -383,11 +386,13 @@ class TestCaptions(unittest.TestCase):
         tamil_phrases = [{"start": 0.0, "end": 1.2, "text": "மார்க்கெட் ஓபன் பாருங்க"}]
         ass_ta = captions.phrases_to_ass(tamil_phrases, caption_language="tamil", uppercase=True)
         self.assertIn("Style: MobileSafe,Noto Sans Tamil,", ass_ta)
-        self.assertIn("மார்க்கெட் ஓபன் பாருங்க", ass_ta)
+        self.assertIn(r"மார்க்கெட் ஓபன்\Nபாருங்க", ass_ta)
 
-        # Denoised wav extraction command includes afftdn
+        # Denoised wav extraction command includes upgraded rumble/mumble cleanup
         wav_cmd = " ".join(captions.build_extract_audio_cmd("in.mp4", "out.wav", denoise=True))
-        self.assertIn("afftdn=nf=-25", wav_cmd)
+        self.assertIn("highpass=f=115:p=2", wav_cmd)
+        self.assertIn("afftdn=nr=18:nf=-28:tn=1", wav_cmd)
+        self.assertIn("agate=", wav_cmd)
         self.assertIn("16000", wav_cmd)
 
     def test_missing_faster_whisper_returns_blocked(self) -> None:
@@ -943,7 +948,10 @@ class TestRootCauseRegressions(unittest.TestCase):
             self.assertFalse(black_png.exists())
 
     def test_silence_cut_adaptive_threshold_and_removed_duration(self) -> None:
-        self.assertIn("afftdn=nf=-25", " ".join(silence_cut.build_denoise_wav_cmd("raw.mp4", "clean.wav")))
+        denoise_cmd = " ".join(silence_cut.build_denoise_wav_cmd("raw.mp4", "clean.wav"))
+        self.assertIn("highpass=f=115:p=2", denoise_cmd)
+        self.assertIn("afftdn=nr=18:nf=-28:tn=1", denoise_cmd)
+        self.assertIn("agate=", denoise_cmd)
         self.assertEqual(silence_cut.compute_adaptive_noise_db(-32.0, -16.0), -28.0)
         self.assertEqual(silence_cut.compute_adaptive_noise_db(-32.0, -5.0), -22.0)   # clamped max
         self.assertEqual(silence_cut.compute_adaptive_noise_db(-42.0, None), -38.0)   # clamped min
@@ -1001,6 +1009,247 @@ class TestRootCauseRegressions(unittest.TestCase):
         reqs = Path("requirements.txt").read_text(encoding="utf-8")
         self.assertIn("numpy", reqs)
         self.assertIn("av>=11,<19", reqs)
+
+
+class TestCoreFourFixes(unittest.TestCase):
+    def test_whisper_transcribes_silence_cut_timeline_with_anti_loop_kwargs(self) -> None:
+        import struct
+        import sys
+        import types
+        import wave
+
+        class FakeArray(list):
+            def __init__(self, data, dtype=None):
+                super().__init__(data)
+                self.dtype = dtype
+
+            @property
+            def size(self) -> int:
+                return len(self)
+
+            def astype(self, dtype):
+                return FakeArray([float(x) for x in self], dtype=dtype)
+
+            def __truediv__(self, val):
+                return FakeArray([x / val for x in self], dtype=self.dtype)
+
+        fake_np = types.ModuleType("numpy")
+        fake_np.float32 = "float32"
+        fake_np.int16 = "int16"
+        fake_np.zeros = lambda n, dtype=None: FakeArray([0.0] * n, dtype=dtype)
+        fake_np.frombuffer = lambda buf, dtype=None: FakeArray(
+            list(struct.unpack(f"<{len(buf) // 2}h", buf)), dtype=dtype
+        )
+        fake_np.clip = lambda arr, lo, hi: FakeArray([max(lo, min(hi, x)) for x in arr], dtype=arr.dtype)
+        fake_np.ascontiguousarray = lambda arr, dtype=None: FakeArray(list(arr), dtype=dtype)
+
+        seen_init: dict[str, object] = {}
+        seen_transcribe: dict[str, object] = {}
+
+        class StrictModel:
+            def __init__(self, model_size, device="cpu", compute_type="int8", cpu_threads=1):
+                seen_init.update({"device": device, "compute_type": compute_type, "cpu_threads": cpu_threads})
+
+            def transcribe(
+                self,
+                audio,
+                language=None,
+                beam_size=5,
+                vad_filter=False,
+                word_timestamps=False,
+                condition_on_previous_text=True,
+                no_speech_threshold=0.6,
+                log_prob_threshold=-1.0,
+                compression_ratio_threshold=2.4,
+                initial_prompt=None,
+            ):
+                seen_transcribe.update({
+                    "beam_size": beam_size,
+                    "condition_on_previous_text": condition_on_previous_text,
+                    "no_speech_threshold": no_speech_threshold,
+                    "log_prob_threshold": log_prob_threshold,
+                    "compression_ratio_threshold": compression_ratio_threshold,
+                })
+                return [], mock.Mock(language="ta", language_probability=0.8)
+
+        fake_fw = types.ModuleType("faster_whisper")
+        fake_fw.WhisperModel = StrictModel
+
+        with tempfile.TemporaryDirectory() as td:
+            wav_path = Path(td) / "cut.wav"
+            with wave.open(str(wav_path), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(16000)
+                wf.writeframes(struct.pack("<4h", 0, 5000, -5000, 0))
+            with mock.patch.dict(sys.modules, {"numpy": fake_np, "faster_whisper": fake_fw}):
+                res = captions.generate_captions("base_concat.mp4", td, "ep", wav_input_path=wav_path)
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(seen_transcribe["beam_size"], 2)
+        self.assertFalse(seen_transcribe["condition_on_previous_text"])
+        self.assertEqual(seen_transcribe["no_speech_threshold"], 0.6)
+        self.assertEqual(seen_transcribe["log_prob_threshold"], -1.0)
+        self.assertEqual(seen_transcribe["compression_ratio_threshold"], 2.2)
+        self.assertGreaterEqual(int(seen_init["cpu_threads"]), 1)
+
+        # Verify run_batch passes silence-cut base_concat.mp4 (never raw uncut source) to generate_captions
+        captured_paths: list[str] = []
+        with tempfile.TemporaryDirectory() as td:
+            raw_mp4 = Path(td) / "raw.mp4"
+            raw_mp4.write_bytes(b"fake")
+            spec_file = Path(td) / "spec.json"
+            spec_file.write_text(json.dumps({"episode_id": "ep_sync", "mode": "trading", "title": "Sync Test"}), encoding="utf-8")
+
+            def fake_render(source_path, keep_intervals, output_path, **kwargs):
+                Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+                Path(output_path).write_bytes(b"cut")
+                return {"ok": True, "output_path": str(output_path), "warnings": [], "blocked": [], "commands": []}
+
+            def fake_caps(trimmed_media_path, **kwargs):
+                captured_paths.append(str(trimmed_media_path))
+                return {
+                    "ok": True, "srt_path": "", "ass_path": "", "words_path": "",
+                    "words_data": {"detected_language": "en", "phrases": []}, "phrases": [],
+                    "suspect_repeats": [], "detected_language": "en", "language_probability": 0.9,
+                    "caption_language": "tanglish", "font_name": "DejaVu Sans",
+                    "caption_line_count": 0, "dialogue_count": 0, "versions": {}, "warnings": [], "blocked": [],
+                }
+
+            with mock.patch("run_batch.ingest.resolve_input", return_value={"ok": True, "path": str(raw_mp4), "blocked": []}), \
+                 mock.patch("run_batch.ingest.probe_media", return_value={"ok": True, "metadata": {"width": 1080, "height": 1920, "fps": 30, "duration": 10.0, "has_audio": True, "rotation": 0}, "blocked": []}), \
+                 mock.patch("run_batch.silence_cut.extract_denoised_wav", return_value={"ok": True, "wav_path": str(Path(td) / "raw_denoised.wav"), "blocked": []}), \
+                 mock.patch("run_batch.silence_cut.detect_silences", return_value={"ok": True, "silences": [(3.0, 5.0)], "keep_intervals": [(0.0, 3.18), (4.82, 10.0)], "edl": {"episode_id": "ep_sync", "kept_duration": 8.36, "removed_duration": 1.64, "keep_intervals": []}, "removed_duration": 1.64, "effective_noise_db": -32.0, "mean_volume_db": -20.0, "adaptive_retry": False, "blocked": []}), \
+                 mock.patch("run_batch.render.render_format", side_effect=fake_render), \
+                 mock.patch("run_batch.captions.generate_captions", side_effect=fake_caps), \
+                 mock.patch("run_batch.director.create_edit_plan", return_value={"ok": True, "edit_plan": {"planner": "local_fallback", "model": "deterministic-local", "note": "test", "cleaned_captions": [], "zooms": [], "visual_cues": [], "callouts": [], "sfx_cues": [], "viral_clips": []}, "edit_plan_path": "", "warnings": [], "blocked": []}), \
+                 mock.patch("run_batch.render.apply_post_overlays", return_value={"ok": True, "output_path": str(Path(td) / "final.mp4"), "blocked": []}), \
+                 mock.patch("run_batch.render.mix_sfx_cues", return_value={"ok": True, "skipped": True, "mixed_count": 0, "blocked": []}), \
+                 mock.patch("run_batch.qc.run_qc_and_preview", return_value={"format": "reel_9x16", "overall": "PASS", "checks": [], "probe": None, "blacks": [], "freezes": [], "vol_stats": {}, "preview_path": "", "blocked": []}):
+                run_batch.run_batch(
+                    spec_path=spec_file,
+                    local_path=str(raw_mp4),
+                    formats="reel_9x16",
+                    out_dir=Path(td) / "out",
+                    tmp_dir=Path(td) / "tmp",
+                    status_path=Path(td) / "STATUS.md",
+                )
+            report_text = (Path(td) / "out" / "ep_sync_REPORT.md").read_text(encoding="utf-8")
+
+        self.assertEqual(len(captured_paths), 1)
+        self.assertTrue(captured_paths[0].endswith("base_concat.mp4"))
+        self.assertNotIn("raw_denoised.wav", captured_paths[0])
+        self.assertNotIn("raw.mp4", captured_paths[0])
+        self.assertIn("[timing] silence=", report_text)
+        self.assertIn("## Timing", report_text)
+        self.assertIn("Cleaned Captions Count", report_text)
+
+    def test_stuck_word_phrase_clamping_non_overlap_and_repeat_detection(self) -> None:
+        raw_phrases = [
+            {
+                "start": 0.0,
+                "end": 9.5,  # stuck phrase!
+                "text": "compared to",
+                "words": [
+                    {"word": "compared", "start": 0.0, "end": 4.2},  # stuck word!
+                    {"word": "to", "start": 0.5, "end": 5.0},
+                ],
+            },
+            {
+                "start": 0.8,  # overlaps previous phrase!
+                "end": 4.0,
+                "text": "market open now",
+                "words": [
+                    {"word": "market", "start": 0.8, "end": 1.1},
+                    {"word": "open", "start": 1.1, "end": 1.4},
+                    {"word": "now", "start": 1.4, "end": 1.6},
+                ],
+            },
+            {
+                "start": 4.2,
+                "end": 4.8,
+                "text": "market open now",
+                "words": [],
+            },
+        ]
+        clamped = captions.clamp_and_sanitize_phrases(raw_phrases, caption_language="tanglish")
+        self.assertLessEqual(clamped[0]["end"] - clamped[0]["start"], 2.6 + 1e-6)
+        self.assertLessEqual(clamped[0]["words"][0]["end"] - clamped[0]["words"][0]["start"], 0.9 + 1e-6)
+        self.assertLessEqual(clamped[0]["end"], clamped[1]["start"] + 1e-6)
+        self.assertLessEqual(clamped[1]["end"], clamped[1]["words"][-1]["end"] + 0.15 + 1e-6)
+
+        repeats = captions.detect_suspect_repeats([
+            {"start": 0.0, "end": 0.5, "text": "compared to"},
+            {"start": 3.0, "end": 3.5, "text": "compared to"},
+        ])
+        self.assertEqual(len(repeats), 1)
+        self.assertEqual(repeats[0]["text"], "compared to")
+
+    def test_tamil_to_tanglish_transliteration_and_wrapping(self) -> None:
+        tamil_sample = "மார்க்கெட் ஓபன் ஆகும்போது liquidity sweep பாருங்க"
+        translit = captions.transliterate_tamil_to_tanglish(tamil_sample)
+        self.assertFalse(captions.has_tamil_unicode(translit))
+        self.assertIn("liquidity sweep", translit)
+
+        wrapped = captions.wrap_caption_lines("Market open aagumbothu liquidity sweep paarunga", max_chars=22)
+        for line in wrapped.split(r"\N"):
+            self.assertLessEqual(len(line), 22)
+
+        ass = captions.phrases_to_ass(
+            [{"start": 0.0, "end": 1.8, "text": tamil_sample}],
+            caption_language="tanglish",
+        )
+        self.assertFalse(captions.has_tamil_unicode(ass))
+        self.assertIn("WrapStyle: 0", ass)
+        self.assertIn(",80,80,", ass)
+
+    def test_relaxed_style_pauses_breath_cushion_and_micro_fades(self) -> None:
+        expected = {
+            "lesson": (0.80, 0.18),
+            "conversation": (0.90, 0.20),
+            "emotional": (1.00, 0.22),
+            "update": (0.65, 0.16),
+            "motivational": (0.55, 0.15),
+        }
+        for name, (min_sil, pad) in expected.items():
+            cfg = styles.get_style(name)["silence"]
+            self.assertEqual(cfg["min_silence"], min_sil)
+            self.assertEqual(cfg["pad"], pad)
+
+        # Pause >1.0s keeps >=0.18s breath cushion even when motivational pad=0.15
+        keeps = silence_cut.silences_to_keep_intervals([(2.0, 3.8)], total_duration=6.0, pad=0.15)
+        self.assertEqual(keeps, [(0.0, 2.18), (3.62, 6.0)])
+
+        cmd, _ = render.build_segment_cmd("in.mp4", 1.0, 3.5, "seg.mp4", "reel_9x16", font_path=None, disclaimer="")
+        joined = " ".join(cmd)
+        self.assertIn("afade=t=in:st=0:d=0.0250", joined)
+        self.assertIn("afade=t=out:st=2.4750:d=0.0250", joined)
+        self.assertIn("highpass=f=115:p=2", joined)
+        self.assertIn("afftdn=nr=18:nf=-28:tn=1", joined)
+        self.assertIn("agate=threshold=0.015:ratio=2.5:attack=15:release=180:range=0.25", joined)
+        self.assertIn("acompressor=threshold=-20dB:ratio=2.2:attack=12:release=150:makeup=1.5", joined)
+
+    def test_fast_non_zoompan_punch_in_and_ci_preset(self) -> None:
+        slices = render.split_timeline_for_zooms(10.0, [{"start": 3.0, "end": 5.0, "scale": 1.12}, {"start": 7.0, "end": 8.0, "scale": 1.01}])
+        self.assertEqual(slices, [(0.0, 3.0, 1.0), (3.0, 5.0, 1.12), (5.0, 10.0, 1.0)])
+
+        zcmd = " ".join(render.build_zoom_segment_cmd("base.mp4", 3.0, 5.0, "z.mp4", 1080, 1920, scale=1.12))
+        self.assertNotIn("zoompan", zcmd)
+        self.assertIn("crop=w=trunc(iw/1.120/2)*2", zcmd)
+        self.assertIn("scale=1080:1920:flags=fast_bilinear", zcmd)
+        self.assertIn("-fps_mode cfr -r 30", zcmd)
+        self.assertIn("afade=t=in:st=0:d=0.0250", zcmd)
+
+        with mock.patch.dict("os.environ", {"CI": "true"}):
+            self.assertEqual(render.get_x264_preset(), "superfast")
+        with mock.patch("pipeline.render._get_ffmpeg_supported_filters", return_value={"highpass", "lowpass", "loudnorm"}):
+            fallback_af = render.resolve_compatible_audio_filter(render.UNIVERSAL_AUDIO_FILTER, ffmpeg_bin="fake_ff")
+        self.assertNotIn("afftdn", fallback_af)
+        self.assertNotIn("agate", fallback_af)
+        self.assertIn("highpass=f=115:p=2", fallback_af)
+
+        tline = run_batch.format_timing_line({"silence": 1.2, "captions": 20.5, "director": 2.3, "render": 18.0, "qc": 3.1, "total": 45.1})
+        self.assertEqual(tline, "[timing] silence=1.2s captions=20.5s director=2.3s render=18.0s qc=3.1s total=45.1s")
 
 
 if __name__ == "__main__":

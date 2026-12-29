@@ -9,10 +9,13 @@
 - **Caption Line Count:** `0` phrases / `0` ASS dialogue events
 - **Run Mode:** dry-run
 - **Status:** `DRY_RUN`
-- **Timestamp:** 2026-12-29 16:12:57 UTC
+- **Timestamp:** 2026-12-29 16:42:15 UTC
 - **Source:** `inbox/episode_01_raw.mp4`
 - **SFX Mixing:** Available: pop, riser, whoosh (-14dB via adelay)
 - **Background Music:** Skipped — no MP3/WAV found in `assets/music/lesson/`
+
+## Timing
+- Not measured (dry-run).
 
 ## Media Probe
 - Not probed (dry-run or source unavailable).
@@ -22,6 +25,7 @@
 
 ## AI Director Plan
 - **Planner:** `local_fallback` (`deterministic-local`)
+- **Cleaned Captions Count:** `0`
 - **Edit Plan JSON:** `(dry-run preview — not written)`
 - **Note:** Dry-run mode — no GEMINI_API_KEY set; local deterministic planner preview.
 - **Counts:** zooms=3, visual_cues=0, callouts=0, sfx_cues=3, retake_cuts=0, viral_clips=0

@@ -7,6 +7,7 @@ callout badges, hardened ASS caption burn-in, SFX mixing, and ducked music mix.
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -14,16 +15,21 @@ from typing import Any
 
 DEFAULT_DISCLAIMER = "Educational commentary only. Not financial advice."
 TARGET_FPS = 30
+MICRO_FADE_SECONDS = 0.025
 
-# Universal voice denoising + compression + loudness normalization for ALL modes and styles
+# Universal voice cleanup (rumble + adaptive denoise + gentle mumble gate + soft compression) BEFORE loudnorm
 UNIVERSAL_AUDIO_FILTER = (
-    "highpass=f=85,lowpass=f=12000,afftdn=nf=-25,"
-    "acompressor=threshold=-18dB:ratio=3:attack=10:release=120,"
+    "highpass=f=115:p=2,lowpass=f=10000,"
+    "afftdn=nr=18:nf=-28:tn=1,"
+    "agate=threshold=0.015:ratio=2.5:attack=15:release=180:range=0.25,"
+    "acompressor=threshold=-20dB:ratio=2.2:attack=12:release=150:makeup=1.5,"
     "loudnorm=I=-14:TP=-1.5:LRA=11"
 )
 TRADING_AUDIO_FILTER = UNIVERSAL_AUDIO_FILTER
 PODCAST_AUDIO_FILTER = UNIVERSAL_AUDIO_FILTER
 AUDIO_FILTER = UNIVERSAL_AUDIO_FILTER  # backwards compatibility
+
+_SUPPORTED_FILTERS_CACHE: dict[str, set[str]] = {}
 
 CAPTION_BURN_FORMATS = {"reel_9x16", "yt_short"}
 
@@ -60,8 +66,48 @@ def _even(n: float) -> int:
     return val if val % 2 == 0 else val - 1
 
 
+def get_x264_preset(preset: str | None = None) -> str:
+    """Use superfast on CI runners for ~2x faster H.264 encoding, veryfast locally."""
+    if preset and preset.strip():
+        return preset.strip()
+    return "superfast" if os.environ.get("CI") else "veryfast"
+
+
+def _get_ffmpeg_supported_filters(ffmpeg_bin: str) -> set[str]:
+    if ffmpeg_bin in _SUPPORTED_FILTERS_CACHE:
+        return _SUPPORTED_FILTERS_CACHE[ffmpeg_bin]
+    supported: set[str] = set()
+    try:
+        proc = subprocess.run([ffmpeg_bin, "-hide_banner", "-filters"], capture_output=True, text=True, timeout=15)
+        if proc.returncode == 0:
+            for line in (proc.stdout or "").splitlines():
+                parts = line.strip().split()
+                if len(parts) >= 2 and "->" in line:
+                    supported.add(parts[1])
+    except Exception:
+        supported = set()
+    _SUPPORTED_FILTERS_CACHE[ffmpeg_bin] = supported
+    return supported
+
+
+def resolve_compatible_audio_filter(audio_filter: str, ffmpeg_bin: str | None = None) -> str:
+    """Gracefully strip afftdn/agate only if the active ffmpeg binary lacks them."""
+    if not audio_filter or not ffmpeg_bin:
+        return audio_filter
+    supported = _get_ffmpeg_supported_filters(ffmpeg_bin)
+    if not supported:
+        return audio_filter
+    kept_parts: list[str] = []
+    for part in audio_filter.split(","):
+        name = part.split("=", 1)[0].strip()
+        if name in {"afftdn", "agate"} and name not in supported:
+            continue
+        kept_parts.append(part)
+    return ",".join(kept_parts) or audio_filter
+
+
 def get_audio_filter(mode: str = "trading") -> str:
-    """Return the universal denoised + compressed + normalized audio filter chain for all modes."""
+    """Return the universal denoised + gated + compressed + normalized audio filter chain for all modes."""
     del mode  # Universal chain applies to ALL modes and styles
     return UNIVERSAL_AUDIO_FILTER
 
@@ -141,35 +187,209 @@ def _disclaimer_drawtext(format_name: str, disclaimer: str, font_path: str) -> s
     )
 
 
-def build_zoom_filter(
+def build_static_crop_scale_filter(scale: float, width: int, height: int) -> str:
+    """Build a fast static even-dimension crop+scale filter (replaces slow frame-by-frame zoompan)."""
+    clamped = max(1.04, min(1.15, float(scale)))
+    return (
+        f"crop=w=trunc(iw/{clamped:.3f}/2)*2:h=trunc(ih/{clamped:.3f}/2)*2:"
+        f"x=(iw-ow)/2:y=(ih-oh)/2,"
+        f"scale={width}:{height}:flags=fast_bilinear,setsar=1,format=yuv420p"
+    )
+
+
+def split_timeline_for_zooms(
+    total_duration: float,
     zooms: list[dict[str, Any]] | None,
-    width: int,
-    height: int,
-    fps: int = TARGET_FPS,
-    max_windows: int = 24,
-) -> str:
-    """Build a per-frame FFmpeg zoompan expression (d=1, exact 30fps CFR sync) for punch-in zooms."""
+    min_delta: float = 0.04,
+) -> list[tuple[float, float, float]]:
+    """Split [0, total_duration] into contiguous non-overlapping (start, end, scale) segments."""
+    dur = max(0.0, float(total_duration))
+    if dur <= 0.05:
+        return []
     valid: list[tuple[float, float, float]] = []
     for item in (zooms or []):
         if not isinstance(item, dict):
             continue
-        start = max(0.0, float(item.get("start", 0.0)))
-        end = float(item.get("end", start))
-        if end <= start + 0.15:
+        scale = float(item.get("scale", 1.0))
+        if (scale - 1.0) < min_delta:
             continue
-        scale = max(1.08, min(1.15, float(item.get("scale", 1.12))))
-        valid.append((start, end, scale))
+        s = max(0.0, min(dur, float(item.get("start", 0.0))))
+        e = max(s, min(dur, float(item.get("end", s))))
+        if e - s < 0.25:
+            continue
+        valid.append((round(s, 4), round(e, 4), round(max(1.08, min(1.15, scale)), 3)))
     if not valid:
-        return ""
+        return [(0.0, round(dur, 4), 1.0)]
 
-    # Nest right-to-left so FFmpeg evaluates exact active punch-in window by frame index / fps
-    expr = "1.0"
-    for start, end, scale in reversed(valid[:max_windows]):
-        expr = f"if(between(on/{fps},{start:.3f},{end:.3f}),{scale:.3f},{expr})"
-    return (
-        f"zoompan=z='{expr}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
-        f"d=1:s={width}x{height}:fps={fps},setsar=1,format=yuv420p"
-    )
+    valid.sort(key=lambda t: (t[0], t[1]))
+    slices: list[tuple[float, float, float]] = []
+    cursor = 0.0
+    for s, e, sc in valid:
+        if s > cursor + 0.05:
+            slices.append((round(cursor, 4), round(s, 4), 1.0))
+        actual_s = max(cursor, s)
+        if e > actual_s + 0.05:
+            slices.append((round(actual_s, 4), round(e, 4), sc))
+            cursor = e
+    if cursor < dur - 0.05:
+        slices.append((round(cursor, 4), round(dur, 4), 1.0))
+    return slices
+
+
+def build_zoom_segment_cmd(
+    source_path: str | Path,
+    start: float,
+    end: float,
+    out_segment_path: str | Path,
+    width: int,
+    height: int,
+    scale: float = 1.0,
+    has_audio: bool = True,
+    fps: int = TARGET_FPS,
+    preset: str | None = None,
+) -> list[str]:
+    """Build fast CFR 30fps segment command applying static crop+scale only on zoomed intervals."""
+    dur = max(0.05, float(end) - float(start))
+    vf_parts = ["setpts=PTS-STARTPTS"]
+    if (float(scale) - 1.0) >= 0.04:
+        vf_parts.append(build_static_crop_scale_filter(scale, width=width, height=height))
+    else:
+        vf_parts.append("setsar=1,format=yuv420p")
+
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-hide_banner",
+        "-ss",
+        f"{max(0.0, float(start)):.4f}",
+        "-i",
+        str(source_path),
+        "-t",
+        f"{dur:.4f}",
+        "-vf",
+        ",".join(vf_parts),
+        "-map",
+        "0:v:0",
+    ]
+    if has_audio:
+        fade_d = min(MICRO_FADE_SECONDS, dur / 3.0)
+        fade_out_st = max(0.0, dur - fade_d)
+        af = (
+            f"aresample=async=1:first_pts=0,"
+            f"afade=t=in:st=0:d={fade_d:.4f},afade=t=out:st={fade_out_st:.4f}:d={fade_d:.4f},"
+            f"asetpts=PTS-STARTPTS"
+        )
+        cmd.extend(["-map", "0:a:0?", "-af", af, "-c:a", "aac", "-b:a", "192k"])
+    else:
+        cmd.append("-an")
+
+    cmd.extend([
+        "-fps_mode",
+        "cfr",
+        "-r",
+        str(fps),
+        "-c:v",
+        "libx264",
+        "-preset",
+        get_x264_preset(preset),
+        "-crf",
+        "22",
+        "-pix_fmt",
+        "yuv420p",
+        "-movflags",
+        "+faststart",
+        str(out_segment_path),
+    ])
+    return cmd
+
+
+def apply_segment_zooms(
+    base_video_path: str | Path,
+    output_path: str | Path,
+    format_name: str,
+    zooms: list[dict[str, Any]] | None,
+    total_duration: float,
+    tmp_dir: str | Path,
+    has_audio: bool = True,
+    fps: int = TARGET_FPS,
+    preset: str | None = None,
+) -> dict[str, Any]:
+    """Apply punch-in zooms via fast static crop+scale segments + concat (zero zoompan)."""
+    width, height = FORMAT_DIMENSIONS[format_name]
+    slices = split_timeline_for_zooms(total_duration, zooms)
+    if not slices or all(sc <= 1.0 + 1e-6 for _, _, sc in slices):
+        return {"ok": True, "skipped": True, "output_path": str(base_video_path), "blocked": []}
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        return {
+            "ok": False,
+            "skipped": False,
+            "output_path": str(output_path),
+            "blocked": [{"stage": f"zoom:{format_name}", "reason": "ffmpeg not installed in PATH", "detail": ""}],
+        }
+
+    zdir = Path(tmp_dir) / "zoom_segments" / format_name
+    zdir.mkdir(parents=True, exist_ok=True)
+    seg_paths: list[Path] = []
+    for idx, (s, e, sc) in enumerate(slices):
+        seg_out = zdir / f"zseg_{idx:04d}.mp4"
+        cmd = build_zoom_segment_cmd(
+            source_path=base_video_path,
+            start=s,
+            end=e,
+            out_segment_path=seg_out,
+            width=width,
+            height=height,
+            scale=sc,
+            has_audio=has_audio,
+            fps=fps,
+            preset=preset,
+        )
+        cmd[0] = ffmpeg_bin
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        except Exception as exc:
+            return {
+                "ok": False,
+                "skipped": False,
+                "output_path": str(output_path),
+                "blocked": [{"stage": f"zoom:{format_name}", "reason": f"Zoom seg {idx} failed", "detail": str(exc)[:200]}],
+            }
+        if proc.returncode != 0 or not seg_out.is_file():
+            err = (proc.stderr or proc.stdout or "Unknown ffmpeg error").strip()[-240:]
+            return {
+                "ok": False,
+                "skipped": False,
+                "output_path": str(output_path),
+                "blocked": [{"stage": f"zoom:{format_name}", "reason": f"Zoom seg {idx} encode error", "detail": err}],
+            }
+        seg_paths.append(seg_out)
+
+    clist = zdir / "concat_list.txt"
+    clist.write_text("\n".join(f"file '{p.resolve().as_posix()}'" for p in seg_paths) + "\n", encoding="utf-8")
+    out_path = Path(output_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    ccmd = build_concat_cmd(clist, out_path)
+    ccmd[0] = ffmpeg_bin
+    try:
+        proc = subprocess.run(ccmd, capture_output=True, text=True, timeout=180)
+    except Exception as exc:
+        return {
+            "ok": False,
+            "skipped": False,
+            "output_path": str(out_path),
+            "blocked": [{"stage": f"zoom:{format_name}", "reason": "Zoom concat failed", "detail": str(exc)[:200]}],
+        }
+    if proc.returncode != 0 or not out_path.is_file():
+        err = (proc.stderr or proc.stdout or "Unknown concat error").strip()[-240:]
+        return {
+            "ok": False,
+            "skipped": False,
+            "output_path": str(out_path),
+            "blocked": [{"stage": f"zoom:{format_name}", "reason": "Zoom concat error", "detail": err}],
+        }
+    return {"ok": True, "skipped": False, "output_path": str(out_path), "blocked": []}
 
 
 def build_callout_filters(
@@ -303,8 +523,9 @@ def build_segment_cmd(
     audio_filter: str | None = None,
     video_grade: str = "",
     fps: int = TARGET_FPS,
+    preset: str | None = None,
 ) -> tuple[list[str], list[str]]:
-    """Build FFmpeg command for trimming and encoding one low-memory 30fps CFR segment."""
+    """Build FFmpeg command for trimming and encoding one low-memory 30fps CFR segment with 25ms micro-fades."""
     vfilter, warnings = build_video_filter(
         format_name=format_name,
         chart_crop=chart_crop,
@@ -313,19 +534,26 @@ def build_segment_cmd(
         video_grade=video_grade,
     )
     uses_complex = "[vout]" in vfilter
+    safe_start = max(0.0, float(start))
+    seg_dur = max(0.05, float(end) - safe_start)
+    fade_d = min(MICRO_FADE_SECONDS, seg_dur / 3.0)
+    fade_out_st = max(0.0, seg_dur - fade_d)
+
     af_base = audio_filter if audio_filter is not None else get_audio_filter(mode)
-    af_chain = f"{af_base},asetpts=PTS-STARTPTS" if af_base else "asetpts=PTS-STARTPTS"
+    fade_chain = f"afade=t=in:st=0:d={fade_d:.4f},afade=t=out:st={fade_out_st:.4f}:d={fade_d:.4f}"
+    sync_tail = f"{fade_chain},aresample=async=1:first_pts=0,asetpts=PTS-STARTPTS"
+    af_chain = f"{af_base},{sync_tail}" if af_base else sync_tail
 
     cmd = [
         "ffmpeg",
         "-y",
         "-hide_banner",
         "-ss",
-        f"{max(0.0, float(start)):.4f}",
-        "-to",
-        f"{max(0.0, float(end)):.4f}",
+        f"{safe_start:.4f}",
         "-i",
         str(source_path),
+        "-t",
+        f"{seg_dur:.4f}",
     ]
 
     if uses_complex:
@@ -346,7 +574,7 @@ def build_segment_cmd(
         "-c:v",
         "libx264",
         "-preset",
-        "veryfast",
+        get_x264_preset(preset),
         "-crf",
         "22",
         "-pix_fmt",
@@ -465,15 +693,16 @@ def build_post_overlay_cmd(
     fps: int = TARGET_FPS,
     duration_seconds: float = 0.0,
     hook_text: str = "",
+    preset: str | None = None,
 ) -> list[str]:
-    """Build FFmpeg 30fps CFR post-concat pass executing zooms, stacked visuals, hook pill, progress bar, callouts, and ASS burn-in."""
+    """Build FFmpeg 30fps CFR post-concat pass executing stacked visuals, hook pill, progress bar, callouts, and ASS burn-in."""
+    del zooms  # Fast static crop+scale punch-ins run in apply_segment_zooms (zero talking-head zoompan)
     if format_name not in FORMAT_DIMENSIONS:
         raise ValueError(f"Unsupported format '{format_name}'. Expected one of {sorted(FORMAT_DIMENSIONS)}")
 
     width, height = FORMAT_DIMENSIONS[format_name]
     overlays = [ov for ov in (broll_overlays or []) if ov.get("path") and float(ov.get("duration", 0)) > 0]
     burn_ass = bool(ass_path) and format_name in CAPTION_BURN_FORMATS
-    zoom_filter = build_zoom_filter(zooms, width=width, height=height, fps=fps)
     callout_filters = build_callout_filters(callouts, format_name=format_name, font_path=font_path)
     hook_filter = build_hook_badge_filter(hook_text, format_name=format_name, font_path=font_path)
     use_progress_bar = float(duration_seconds or 0.0) > 0.2
@@ -484,8 +713,6 @@ def build_post_overlay_cmd(
 
     if not overlays and not use_progress_bar:
         simple_filters: list[str] = ["setpts=PTS-STARTPTS"]
-        if zoom_filter:
-            simple_filters.append(zoom_filter)
         if hook_filter:
             simple_filters.append(hook_filter)
         simple_filters.extend(callout_filters)
@@ -495,11 +722,7 @@ def build_post_overlay_cmd(
             simple_filters.append(build_ass_filter(ass_path, fonts_dir=fonts_dir))
         cmd.extend(["-vf", ",".join(simple_filters), "-map", "0:v:0"])
     else:
-        chain_parts: list[str] = []
-        base_pre = ["setpts=PTS-STARTPTS"]
-        if zoom_filter:
-            base_pre.append(zoom_filter)
-        chain_parts.append(f"[0:v]{','.join(base_pre)}[vbase]")
+        chain_parts: list[str] = ["[0:v]setpts=PTS-STARTPTS[vbase]"]
         cur_label = "vbase"
 
         for idx, ov in enumerate(overlays):
@@ -518,7 +741,6 @@ def build_post_overlay_cmd(
 
         if use_progress_bar:
             dur = float(duration_seconds)
-            # Track + animated 4px #F5B700 bar sliding via overlay x (per-frame safe in all FFmpeg versions)
             chain_parts.append(
                 f"[{cur_label}]drawbox=x=0:y=ih-20:w=iw:h=4:color=0xffffff@0.18:t=fill[ptrack]"
             )
@@ -547,7 +769,7 @@ def build_post_overlay_cmd(
         cmd.extend(["-filter_complex", ";".join(chain_parts), "-map", "[vfinal]"])
 
     if has_audio:
-        cmd.extend(["-map", "0:a:0?", "-af", "asetpts=PTS-STARTPTS", "-c:a", "aac", "-b:a", "192k"])
+        cmd.extend(["-map", "0:a:0?", "-af", "aresample=async=1:first_pts=0,asetpts=PTS-STARTPTS", "-c:a", "aac", "-b:a", "192k"])
     else:
         cmd.append("-an")
 
@@ -559,7 +781,7 @@ def build_post_overlay_cmd(
         "-c:v",
         "libx264",
         "-preset",
-        "veryfast",
+        get_x264_preset(preset),
         "-crf",
         "22",
         "-pix_fmt",
@@ -912,6 +1134,10 @@ def render_format(
         }
 
     resolved_font = font_path if font_path is not None else find_system_font()
+    resolved_af = resolve_compatible_audio_filter(
+        audio_filter if audio_filter is not None else get_audio_filter(mode),
+        ffmpeg_bin=ffmpeg_bin,
+    )
     seg_dir = Path(tmp_segments_dir) / format_name
     seg_dir.mkdir(parents=True, exist_ok=True)
     out_path = Path(output_path)
@@ -931,7 +1157,7 @@ def render_format(
             font_path=resolved_font,
             has_audio=has_audio,
             mode=mode,
-            audio_filter=audio_filter,
+            audio_filter=resolved_af,
             video_grade=video_grade,
             fps=fps,
         )
