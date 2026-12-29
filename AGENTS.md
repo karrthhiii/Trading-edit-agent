@@ -17,15 +17,17 @@
 - Never ask questions mid-run or stall waiting for user input.
 - Log missing/corrupted files, unsupported URLs, download errors, missing binaries, or missing fonts under `BLOCKED` in `out/<episode_id>_REPORT.md` and keep going.
 
-## 5. Quota-Saving Output Rule (STRICT)
-- Do NOT write long explanations or summaries in the chat reply.
-- At the end of every task, update `PROJECT_STATE.md` and `UPDATE.md` with these exact 5 sections:
-  - **Step Completed**
-  - **Files Created / Updated**
-  - **What Was Fixed / Verified**
-  - **Still Needs Fixing / Pending**
-  - **Recommendations for Gemini**
-- Print **ONLY** the exact contents of `UPDATE.md` at the very bottom of your reply.
+## 5. Artifact-Only Output Rule (STRICT — ALL Chats & Agents)
+- Do NOT write explanations, summaries, or paste `UPDATE.md` text directly in chat.
+- At the end of every task:
+  1. Update `PROJECT_STATE.md` and repo `UPDATE.md` with these exact 5 sections:
+     - **Step Completed**
+     - **Files Created / Updated**
+     - **What Was Fixed / Verified**
+     - **Still Needs Fixing / Pending**
+     - **Recommendations for Gemini**
+  2. Write/update the exact same `UPDATE.md` as a user-facing Artifact (`<appDataDir>/brain/<conversation-id>/UPDATE.md`, `UserFacing: true`, `RequestFeedback: false`) so the UI opens it with Copy / Share / Download actions.
+  3. In chat, output **ONLY** the clickable link to the `UPDATE.md` artifact—no other text.
 
 ## 6. Verification & Scope
 - Keep offline unit tests passing: `python3 -m unittest discover -s tests -v`
