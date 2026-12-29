@@ -23,6 +23,7 @@ Active Phase: Core 4 Fixes (Caption Sync/Glyphs/Wrapping, Natural Pause Cuts, Ru
 - [x] Batch orchestrator: `run_batch.py` (strictly transcribes silence-cut `base_target`, runs fast `apply_segment_zooms`, passes `caption_language` to `cleaned_captions_to_phrases`, logs `[timing] silence=... captions=... director=... render=... qc=... total=...`, `cleaned_captions` count, and suspect repeated segments in `out/<episode_id>_REPORT.md`)
 - [x] Cloud workflow: `.github/workflows/edit_batch.yml`
 - [x] Unit tests: `tests/test_pipeline.py` (50/50 passing locally and under `CI=true`; `yt_talk` render builder test matches `render.get_x264_preset()`)
+- [x] Global agent skills audit: `SKILLS_AUDIT.md` (10 video-editing skills configured in `~/.gemini/config/skills/` incl. `remotion-best-practices/sub-skills/` 13 docs; `pipeline/`, `tests/`, `requirements.txt` untouched)
 - [x] Handoff log: `UPDATE.md` (repo + user-facing artifact)
 
 ## Next Recommended Action
