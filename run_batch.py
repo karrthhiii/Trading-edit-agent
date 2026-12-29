@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Batch orchestrator for the ₹0 / $0 cloud-only trading & podcast video-editing agent."""
+"""Batch orchestrator for the ₹0 / $0 cloud-only Tamil/English/Tanglish video-editing agent."""
 
 from __future__ import annotations
 
@@ -12,9 +12,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from pipeline import broll, captions, ingest, qc, render, silence_cut, styles
+from pipeline import broll, captions, director, ingest, qc, render, silence_cut, styles, visual_generator
 
 DEFAULT_DISCLAIMER = "Educational commentary only. Not financial advice."
+FORMAT_CHOICES = ("reel_9x16", "yt_short", "yt_talk", "all")
+DEFAULT_FORMATS_ARG = "reel_9x16"
 
 
 def load_spec(spec_path: str | Path) -> dict[str, Any]:
@@ -24,6 +26,17 @@ def load_spec(spec_path: str | Path) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise ValueError(f"Spec must be a JSON object: {path}")
     return data
+
+
+def resolve_target_formats(formats_arg: str | None, spec_formats: list[str] | None = None) -> list[str]:
+    """Resolve --formats CLI/workflow flag against episode spec target_formats."""
+    base_formats = list(spec_formats or ["reel_9x16", "yt_short", "yt_talk"])
+    choice = (formats_arg or "").strip().lower()
+    if not choice or choice == "all":
+        return base_formats
+    if choice in render.FORMAT_DIMENSIONS:
+        return [choice]
+    raise ValueError(f"Unsupported formats option '{choice}'. Expected one of {list(FORMAT_CHOICES)}")
 
 
 def _profile_for_format(fmt: str, mode: str = "trading") -> str:
@@ -65,6 +78,16 @@ def write_report(
     blocked: list[dict[str, str]],
     style_name: str = "lesson",
     music_note: str = "",
+    sfx_note: str = "",
+    caption_language: str = captions.DEFAULT_CAPTION_LANGUAGE,
+    caption_font: str = captions.FONT_LATIN,
+    detected_language: str = "unknown",
+    language_probability: float = 0.0,
+    caption_line_count: int = 0,
+    dialogue_count: int = 0,
+    words_json_path: str = "",
+    edit_plan_summary: dict[str, Any] | None = None,
+    formats_label: str = DEFAULT_FORMATS_ARG,
 ) -> None:
     report_path.parent.mkdir(parents=True, exist_ok=True)
     status = "DRY_RUN" if dry_run else ("BLOCKED" if blocked else "OK")
@@ -76,10 +99,15 @@ def write_report(
         f"- **Title:** {title}",
         f"- **Style Preset:** `{style_name}`",
         f"- **Preset Mode:** `{mode}`",
+        f"- **Target Formats:** `{formats_label}`",
+        f"- **Caption Language:** `{caption_language}` (font: `{caption_font}`)",
+        f"- **Detected Speech Language:** `{detected_language}` (prob={language_probability:.2f})",
+        f"- **Caption Line Count:** `{caption_line_count}` phrases / `{dialogue_count}` ASS dialogue events",
         f"- **Run Mode:** {'dry-run' if dry_run else 'render'}",
         f"- **Status:** `{status}`",
         f"- **Timestamp:** {now}",
         f"- **Source:** `{source_desc}`",
+        f"- **SFX Mixing:** {sfx_note or 'Skipped'}",
         f"- **Background Music:** {music_note or 'Skipped'}",
         "",
         "## Media Probe",
@@ -92,20 +120,44 @@ def write_report(
     else:
         lines.append("- Not probed (dry-run or source unavailable).")
 
+    lines.extend(["", "## AI Director Plan"])
+    if edit_plan_summary:
+        plan = edit_plan_summary.get("plan") or {}
+        plan_path = edit_plan_summary.get("path") or "(in-memory preview)"
+        lines.extend([
+            f"- **Planner:** `{plan.get('planner', 'local_fallback')}` (`{plan.get('model', 'n/a')}`)",
+            f"- **Edit Plan JSON:** `{plan_path}`",
+            f"- **Note:** {plan.get('note', '')}",
+            f"- **Counts:** zooms={len(plan.get('zooms') or [])}, "
+            f"visual_cues={len(plan.get('visual_cues') or [])}, "
+            f"callouts={len(plan.get('callouts') or [])}, "
+            f"sfx_cues={len(plan.get('sfx_cues') or [])}, "
+            f"retake_cuts={len(plan.get('retake_cuts') or [])}, "
+            f"viral_clips={len(plan.get('viral_clips') or [])}",
+        ])
+    else:
+        lines.append("- Not generated.")
+
     lines.extend(["", "## EDL Files"])
     lines.extend(f"- `{p}`" for p in edl_paths) if edl_paths else lines.append("- None generated.")
 
-    lines.extend(["", "## Captions (SRT / ASS)"])
-    lines.extend(f"- `{p}`" for p in caption_files) if caption_files else lines.append("- None generated.")
+    lines.extend(["", "## Captions (SRT / ASS / Words JSON)"])
+    if words_json_path:
+        lines.append(f"- `{words_json_path}`")
+    if caption_files:
+        lines.extend(f"- `{p}`" for p in caption_files)
+    elif not words_json_path:
+        lines.append("- None generated.")
 
-    lines.extend(["", "## B-Roll Assets & Licenses"])
+    lines.extend(["", "## B-Roll & AI Visual Assets"])
     if broll_assets:
         for asset in broll_assets:
             attr_part = f" — {asset['attribution']}" if asset.get("attribution") else ""
             url_part = f" | {asset['url']}" if asset.get("url") else ""
+            layout_part = f", `{asset['layout']}`" if asset.get("layout") else ""
             lines.append(
-                f"- **Cue {asset['index']}** (`{asset['start']}s`, `{asset['duration']}s`, `{asset['source_type']}`, "
-                f"`{asset['status']}`): {asset.get('license', '')}{attr_part}{url_part}"
+                f"- **Cue {asset['index']}** (`{asset['start']}s`, `{asset['duration']}s`{layout_part}, "
+                f"`{asset['source_type']}`, `{asset['status']}`): {asset.get('license', '')}{attr_part}{url_part}"
             )
     else:
         lines.append("- None.")
@@ -149,6 +201,8 @@ def write_status(
     warnings: list[str],
     blocked: list[dict[str, str]],
     style_name: str = "lesson",
+    caption_language: str = captions.DEFAULT_CAPTION_LANGUAGE,
+    formats_label: str = DEFAULT_FORMATS_ARG,
 ) -> None:
     """Write a concise root STATUS.md (<20 lines)."""
     status = "DRY_RUN" if dry_run else ("BLOCKED" if blocked else "OK")
@@ -159,7 +213,8 @@ def write_status(
     lines = [
         "# STATUS",
         "",
-        f"- **Episode:** `{episode_id}` (`{mode}` / `{style_name}`)",
+        f"- **Episode:** `{episode_id}` (`{mode}` / `{style_name}` / `{caption_language}`)",
+        f"- **Formats:** `{formats_label}`",
         f"- **Mode:** `{'dry-run' if dry_run else 'render'}`",
         f"- **Result:** `{status}`",
         f"- **Updated:** {now}",
@@ -172,7 +227,7 @@ def write_status(
     status_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def _clip_broll_for_duration(assets: list[dict[str, Any]], kept_duration: float) -> list[dict[str, Any]]:
+def _clip_overlays_for_duration(assets: list[dict[str, Any]], kept_duration: float) -> list[dict[str, Any]]:
     overlays: list[dict[str, Any]] = []
     for item in assets:
         if item.get("status") != "resolved" or not item.get("path"):
@@ -207,6 +262,8 @@ def run_batch(
     local_path: str = "",
     dry_run: bool = False,
     style: str = "",
+    formats: str = DEFAULT_FORMATS_ARG,
+    caption_language: str = captions.DEFAULT_CAPTION_LANGUAGE,
     out_dir: str | Path = "out",
     tmp_dir: str | Path = "tmp",
     status_path: str | Path = "STATUS.md",
@@ -217,11 +274,13 @@ def run_batch(
     if mode not in {"trading", "podcast"}:
         mode = "trading"
 
-    # Style precedence: --style CLI flag > spec["style"] > default ("conversation" for podcast else "lesson")
     default_style = "conversation" if mode == "podcast" else "lesson"
     chosen_style_name = (style or spec.get("style") or default_style).strip().lower()
     style_cfg = styles.get_style(chosen_style_name)
     style_name = style_cfg["name"]
+
+    cap_lang = captions.normalize_caption_language(caption_language)
+    cap_font = captions.get_font_for_language(cap_lang)
 
     title = str(spec.get("title", episode_id))
     force_disclaimer = bool(spec.get("force_disclaimer", False))
@@ -235,7 +294,8 @@ def run_batch(
     silence_override = style_cfg["silence"]
 
     chart_crop = str(spec.get("chart_crop", "blur_bg_pad"))
-    target_formats = list(spec.get("target_formats") or ["reel_9x16", "yt_short", "yt_talk"])
+    target_formats = resolve_target_formats(formats, spec.get("target_formats"))
+    formats_label = ",".join(target_formats)
     chapters = list(spec.get("chapters") or [])
     raw_broll_cues = list(spec.get("broll_cues") or [])
     broll_cues = _apply_style_to_broll_cues(raw_broll_cues, style_name)
@@ -251,6 +311,12 @@ def run_batch(
     else:
         music_note = f"Skipped — no MP3/WAV found in `{style_cfg['music_dir']}/`"
 
+    sfx_map = render.find_sfx_map()
+    if sfx_map:
+        sfx_note = f"Available: {', '.join(sorted(sfx_map))} (-14dB via adelay)"
+    else:
+        sfx_note = f"Skipped — no whoosh/pop/riser MP3/WAV found in `{render.DEFAULT_SFX_DIR}/`"
+
     out_root = Path(out_dir)
     ep_out_dir = out_root / episode_id
     out_root.mkdir(parents=True, exist_ok=True)
@@ -264,6 +330,12 @@ def run_batch(
     broll_assets: list[dict[str, Any]] = []
     qc_results: list[dict[str, Any]] = []
     probe_meta: dict[str, Any] | None = None
+    detected_language = "unknown"
+    language_probability = 0.0
+    caption_line_count = 0
+    dialogue_count = 0
+    words_json_path = ""
+    edit_plan_summary: dict[str, Any] | None = None
 
     font_path = render.find_system_font()
     if not font_path and disclaimer.strip():
@@ -289,6 +361,17 @@ def run_batch(
             )
             blocked.extend(broll_blocked)
 
+        plan_res = director.create_edit_plan(
+            words_data=None,
+            episode_id=episode_id,
+            style_name=style_name,
+            caption_language=cap_lang,
+            duration=30.0,
+            out_dir=None,
+            dry_run=True,
+        )
+        edit_plan_summary = {"plan": plan_res["edit_plan"], "path": "(dry-run preview — not written)"}
+
         for fmt in target_formats:
             out_file = ep_out_dir / f"{episode_id}_{fmt}.mp4"
             _, fmt_warnings = render.build_video_filter(
@@ -307,15 +390,24 @@ def run_batch(
             report_path, episode_id, title, mode, True, source_desc, None,
             edl_paths, caption_files, broll_assets, outputs, qc_results,
             chapters, warnings, blocked, style_name=style_name, music_note=music_note,
+            sfx_note=sfx_note, caption_language=cap_lang, caption_font=cap_font,
+            detected_language=detected_language, language_probability=language_probability,
+            caption_line_count=caption_line_count, dialogue_count=dialogue_count,
+            words_json_path=words_json_path, edit_plan_summary=edit_plan_summary,
+            formats_label=formats_label,
         )
         write_status(
             Path(status_path), episode_id, mode, True, outputs, qc_results,
-            warnings, blocked, style_name=style_name,
+            warnings, blocked, style_name=style_name, caption_language=cap_lang,
+            formats_label=formats_label,
         )
-        print(f"[DRY_RUN] ({mode}/{style_name}) Planned {len(outputs)} outputs for {episode_id}. Report: {report_path}")
+        print(
+            f"[DRY_RUN] ({mode}/{style_name}/{cap_lang}) Planned {len(outputs)} outputs "
+            f"({formats_label}) for {episode_id}. Report: {report_path}"
+        )
         return 0
 
-    # Real run: ingest -> probe -> silence_cut -> base render -> captions (post-cut) -> overlay -> music -> QC
+    # Real run: ingest -> probe -> silence_cut -> denoised CFR base render -> Whisper -> AI Director -> visuals -> overlay -> SFX -> music -> QC
     ingest_res = ingest.resolve_input(
         local_path=effective_local,
         video_url=effective_url,
@@ -328,10 +420,13 @@ def run_batch(
             report_path, episode_id, title, mode, False, source_desc, None,
             edl_paths, caption_files, broll_assets, outputs, qc_results,
             chapters, warnings, blocked, style_name=style_name, music_note=music_note,
+            sfx_note=sfx_note, caption_language=cap_lang, caption_font=cap_font,
+            formats_label=formats_label,
         )
         write_status(
             Path(status_path), episode_id, mode, False, outputs, qc_results,
-            warnings, blocked, style_name=style_name,
+            warnings, blocked, style_name=style_name, caption_language=cap_lang,
+            formats_label=formats_label,
         )
         print(f"[BLOCKED] Ingest failed for {episode_id}. See {report_path}")
         return 0
@@ -344,10 +439,13 @@ def run_batch(
             report_path, episode_id, title, mode, False, source_desc, None,
             edl_paths, caption_files, broll_assets, outputs, qc_results,
             chapters, warnings, blocked, style_name=style_name, music_note=music_note,
+            sfx_note=sfx_note, caption_language=cap_lang, caption_font=cap_font,
+            formats_label=formats_label,
         )
         write_status(
             Path(status_path), episode_id, mode, False, outputs, qc_results,
-            warnings, blocked, style_name=style_name,
+            warnings, blocked, style_name=style_name, caption_language=cap_lang,
+            formats_label=formats_label,
         )
         print(f"[BLOCKED] Probe failed for {episode_id}. See {report_path}")
         return 0
@@ -356,12 +454,10 @@ def run_batch(
     duration = float(probe_meta["duration"])
     has_audio = bool(probe_meta["has_audio"])
 
-    # Resolve B-roll cues per orientation (vertical vs landscape) once
+    # Resolve spec B-roll cues per orientation (no blue slate cards)
     broll_by_orient: dict[str, list[dict[str, Any]]] = {}
     if broll_cues:
-        needed_orients = set()
-        for fmt in target_formats:
-            needed_orients.add("vertical" if fmt in render.CAPTION_BURN_FORMATS else "landscape")
+        needed_orients = {"vertical" if fmt in render.CAPTION_BURN_FORMATS else "landscape" for fmt in target_formats}
         for orient in sorted(needed_orients):
             prefer_vert = orient == "vertical"
             w, h = (1080, 1920) if prefer_vert else (1920, 1080)
@@ -383,6 +479,8 @@ def run_batch(
 
     edl_cache: dict[str, dict[str, Any]] = {}
     captions_cache: dict[str, dict[str, Any]] = {}
+    director_cache: dict[str, dict[str, Any]] = {}
+    ai_visuals_cache: dict[tuple[str, str], list[dict[str, Any]]] = {}
 
     for fmt in target_formats:
         profile_name = _profile_for_format(fmt, mode=mode)
@@ -423,79 +521,182 @@ def run_batch(
         kept_duration = sum(e - s for s, e in keep_intervals)
         out_file = ep_out_dir / f"{episode_id}_{fmt}.mp4"
         orient = "vertical" if fmt in render.CAPTION_BURN_FORMATS else "landscape"
-        fmt_broll = _clip_broll_for_duration(broll_by_orient.get(orient, []), kept_duration)
+        w, h = render.FORMAT_DIMENSIONS[fmt]
 
-        need_caption_gen = has_audio and (fmt in render.CAPTION_BURN_FORMATS) and (profile_name not in captions_cache)
-        need_post_pass = bool(fmt_broll) or (has_audio and fmt in render.CAPTION_BURN_FORMATS)
-        base_target = Path(tmp_dir) / "segments" / fmt / "base_concat.mp4" if need_post_pass else out_file
-
+        # Render clean intermediate base segments (disclaimer is burned once in post-pass after zooms/overlays)
+        base_target = Path(tmp_dir) / "segments" / fmt / "base_concat.mp4"
         ren_res = render.render_format(
             source_path=source_media,
             keep_intervals=keep_intervals,
             output_path=base_target,
             format_name=fmt,
             chart_crop=chart_crop,
-            disclaimer=disclaimer,
+            disclaimer="",
             tmp_segments_dir=Path(tmp_dir) / "segments",
             has_audio=has_audio,
             font_path=font_path,
             mode=mode,
             video_grade=video_grade,
+            fps=render.TARGET_FPS,
         )
-        for w in ren_res["warnings"]:
-            if w not in warnings:
-                warnings.append(w)
+        for w_msg in ren_res["warnings"]:
+            if w_msg not in warnings:
+                warnings.append(w_msg)
         if not ren_res["ok"]:
             blocked.extend(ren_res["blocked"])
             outputs.append({"format": fmt, "path": str(out_file), "status": "blocked"})
             continue
 
-        # Run Whisper AFTER silence cutting on the trimmed audio for zero timestamp drift
-        if need_caption_gen:
+        # Run Whisper (small, CPU int8, auto-detect) on the ALREADY noise-reduced trimmed audio
+        if has_audio and profile_name not in captions_cache:
             cap_res = captions.generate_captions(
                 trimmed_media_path=base_target,
                 out_dir=ep_out_dir,
                 stem=f"{episode_id}_{profile_name}",
+                model_size=captions.DEFAULT_MODEL_SIZE,
                 tmp_dir=Path(tmp_dir) / "captions",
                 max_words=int(cap_style["max_words_per_line"]),
                 font_size=int(cap_style["font_size"]),
                 active_color=str(cap_style["highlight_color"]),
                 uppercase=bool(cap_style["uppercase"]),
+                caption_language=cap_lang,
+                episode_id=episode_id,
+                denoise_audio=False,  # base_target already denoised with UNIVERSAL_AUDIO_FILTER
             )
             captions_cache[profile_name] = cap_res
             warnings.extend(cap_res.get("warnings") or [])
             if cap_res["ok"]:
-                if cap_res.get("srt_path"):
+                detected_language = str(cap_res.get("detected_language") or "unknown")
+                language_probability = float(cap_res.get("language_probability") or 0.0)
+                if cap_res.get("words_path"):
+                    words_json_path = str(cap_res["words_path"])
+                if cap_res.get("srt_path") and cap_res["srt_path"] not in caption_files:
                     caption_files.append(cap_res["srt_path"])
-                if cap_res.get("ass_path"):
+                if cap_res.get("ass_path") and cap_res["ass_path"] not in caption_files:
                     caption_files.append(cap_res["ass_path"])
+                caption_line_count = int(cap_res.get("caption_line_count") or 0)
+                dialogue_count = int(cap_res.get("dialogue_count") or 0)
             else:
                 blocked.extend(cap_res.get("blocked") or [])
+
+        # Run bilingual AI Director (Gemini REST + deterministic ₹0 local fallback)
+        if profile_name not in director_cache:
+            words_data = (captions_cache.get(profile_name) or {}).get("words_data")
+            plan_res = director.create_edit_plan(
+                words_data=words_data,
+                episode_id=episode_id,
+                style_name=style_name,
+                caption_language=cap_lang,
+                duration=kept_duration,
+                out_dir=ep_out_dir,
+            )
+            director_cache[profile_name] = plan_res
+            warnings.extend(plan_res.get("warnings") or [])
+            edit_plan_summary = {"plan": plan_res["edit_plan"], "path": plan_res.get("edit_plan_path") or ""}
+
+            # Rebuild SRT/ASS from AI Director's cleaned_captions so Tanglish/English/Tamil fixes are burned in
+            cleaned_caps = plan_res["edit_plan"].get("cleaned_captions") or []
+            if cleaned_caps:
+                cleaned_phrases = captions.cleaned_captions_to_phrases(
+                    cleaned_caps,
+                    max_words=int(cap_style["max_words_per_line"]),
+                )
+                if cleaned_phrases:
+                    srt_p, ass_p = captions.save_captions_files(
+                        cleaned_phrases,
+                        out_dir=ep_out_dir,
+                        stem=f"{episode_id}_{profile_name}",
+                        font_name=cap_font,
+                        font_size=int(cap_style["font_size"]),
+                        active_color=str(cap_style["highlight_color"]),
+                        uppercase=bool(cap_style["uppercase"]),
+                        caption_language=cap_lang,
+                    )
+                    if str(srt_p) not in caption_files:
+                        caption_files.append(str(srt_p))
+                    if str(ass_p) not in caption_files:
+                        caption_files.append(str(ass_p))
+                    caption_line_count = len(cleaned_phrases)
+                    dialogue_count = captions.count_ass_dialogue_lines(ass_p)
+                    if profile_name in captions_cache:
+                        captions_cache[profile_name]["ass_path"] = str(ass_p)
+                        captions_cache[profile_name]["srt_path"] = str(srt_p)
+                        captions_cache[profile_name]["phrases"] = cleaned_phrases
+                        captions_cache[profile_name]["caption_line_count"] = caption_line_count
+                        captions_cache[profile_name]["dialogue_count"] = dialogue_count
+
+        edit_plan = director_cache[profile_name]["edit_plan"]
+        zooms = list(edit_plan.get("zooms") or [])
+        callouts = list(edit_plan.get("callouts") or [])
+        sfx_cues = list(edit_plan.get("sfx_cues") or [])
+
+        # Generate AI visuals matched to edit_plan.json visual_cues (skip cleanly without CF creds)
+        ai_key = (profile_name, orient)
+        if ai_key not in ai_visuals_cache:
+            ai_assets, ai_blocked = visual_generator.generate_visuals_from_edit_plan(
+                edit_plan=edit_plan,
+                style_name=style_name,
+                width=w,
+                height=h,
+                fps=render.TARGET_FPS,
+                cache_dir=Path(tmp_dir) / "cache",
+                work_dir=Path(tmp_dir) / "ai_visuals" / orient,
+            )
+            ai_visuals_cache[ai_key] = ai_assets
+            blocked.extend(ai_blocked)
+            if ai_assets:
+                broll_assets.extend(ai_assets)
+
+        combined_visuals = list(broll_by_orient.get(orient, [])) + list(ai_visuals_cache.get(ai_key, []))
+        fmt_overlays = _clip_overlays_for_duration(combined_visuals, kept_duration)
 
         ass_to_burn: str | None = None
         if fmt in render.CAPTION_BURN_FORMATS and profile_name in captions_cache:
             c_res = captions_cache[profile_name]
-            if c_res["ok"] and c_res.get("phrases") and c_res.get("ass_path"):
+            if c_res.get("ok") and c_res.get("phrases") and c_res.get("ass_path"):
                 ass_to_burn = c_res["ass_path"]
 
+        need_post_pass = (
+            bool(fmt_overlays)
+            or bool(zooms)
+            or bool(callouts)
+            or bool(ass_to_burn)
+            or bool(disclaimer.strip())
+        )
         if need_post_pass:
-            if fmt_broll or ass_to_burn:
-                ov_res = render.apply_post_overlays(
-                    base_video_path=base_target,
-                    output_path=out_file,
-                    format_name=fmt,
-                    broll_overlays=fmt_broll,
-                    ass_path=ass_to_burn,
-                    disclaimer=disclaimer,
-                    font_path=font_path,
-                )
-                if not ov_res["ok"]:
-                    blocked.extend(ov_res["blocked"])
-                    shutil.copy2(base_target, out_file)
-                    warnings.append(f"Used base concat output for {fmt} after overlay/caption failure.")
-            else:
+            ov_res = render.apply_post_overlays(
+                base_video_path=base_target,
+                output_path=out_file,
+                format_name=fmt,
+                broll_overlays=fmt_overlays,
+                ass_path=ass_to_burn,
+                disclaimer=disclaimer,
+                font_path=font_path,
+                zooms=zooms,
+                callouts=callouts,
+                has_audio=has_audio,
+                fps=render.TARGET_FPS,
+            )
+            if not ov_res["ok"]:
+                blocked.extend(ov_res["blocked"])
                 out_file.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(base_target, out_file)
+                warnings.append(f"Used base concat output for {fmt} after overlay/caption failure.")
+        else:
+            out_file.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(base_target, out_file)
+
+        # Optional SFX mixing at edit_plan sfx_cues (-14dB adelay)
+        if has_audio and sfx_cues and sfx_map:
+            pre_sfx = Path(tmp_dir) / "segments" / fmt / "pre_sfx.mp4"
+            shutil.copy2(out_file, pre_sfx)
+            sfx_res = render.mix_sfx_cues(pre_sfx, sfx_cues, out_file)
+            if not sfx_res["ok"]:
+                blocked.extend(sfx_res["blocked"])
+                shutil.copy2(pre_sfx, out_file)
+                warnings.append(f"Skipped SFX mix for {fmt} after FFmpeg error.")
+            elif not sfx_res.get("skipped"):
+                sfx_note = f"Mixed {sfx_res.get('mixed_count', 0)} cues (-14dB via adelay)"
 
         # Optional background music mixing with sidechain ducking
         if music_track and has_audio:
@@ -524,17 +725,23 @@ def run_batch(
         report_path, episode_id, title, mode, False, source_desc, probe_meta,
         edl_paths, caption_files, broll_assets, outputs, qc_results,
         chapters, warnings, blocked, style_name=style_name, music_note=music_note,
+        sfx_note=sfx_note, caption_language=cap_lang, caption_font=cap_font,
+        detected_language=detected_language, language_probability=language_probability,
+        caption_line_count=caption_line_count, dialogue_count=dialogue_count,
+        words_json_path=words_json_path, edit_plan_summary=edit_plan_summary,
+        formats_label=formats_label,
     )
     write_status(
         Path(status_path), episode_id, mode, False, outputs, qc_results,
-        warnings, blocked, style_name=style_name,
+        warnings, blocked, style_name=style_name, caption_language=cap_lang,
+        formats_label=formats_label,
     )
-    print(f"[DONE] ({mode}/{style_name}) Report: {report_path} | Blocked: {len(blocked)}")
+    print(f"[DONE] ({mode}/{style_name}/{cap_lang}) Report: {report_path} | Blocked: {len(blocked)}")
     return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="₹0 / $0 cloud-only batch video-editing agent")
+    parser = argparse.ArgumentParser(description="₹0 / $0 cloud-only Tamil/English/Tanglish video-editing agent")
     parser.add_argument("--spec", default="specs/episode_01.json", help="Path to episode spec JSON")
     parser.add_argument("--video-url", default="", help="Override source video URL (Google Drive or direct)")
     parser.add_argument("--local-path", default="", help="Override local source video path")
@@ -543,6 +750,18 @@ def build_parser() -> argparse.ArgumentParser:
         default="",
         choices=["", *styles.STYLE_NAMES],
         help="One-tap style preset override (lesson, motivational, emotional, update, conversation)",
+    )
+    parser.add_argument(
+        "--formats",
+        default=DEFAULT_FORMATS_ARG,
+        choices=list(FORMAT_CHOICES),
+        help="Target output formats (reel_9x16, yt_short, yt_talk, or all; default: reel_9x16)",
+    )
+    parser.add_argument(
+        "--caption-language",
+        default=captions.DEFAULT_CAPTION_LANGUAGE,
+        choices=list(captions.CAPTION_LANGUAGES),
+        help="Output caption language (tanglish, english, or tamil; default: tanglish)",
     )
     parser.add_argument("--dry-run", action="store_true", help="Plan outputs and write report without rendering")
     return parser
@@ -556,6 +775,8 @@ def main(argv: list[str] | None = None) -> int:
         local_path=args.local_path,
         dry_run=args.dry_run,
         style=args.style,
+        formats=args.formats,
+        caption_language=args.caption_language,
     )
 
 

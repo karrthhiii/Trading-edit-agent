@@ -1,4 +1,9 @@
-"""Pure-Python FFmpeg command builders and low-memory segment+concat renderer."""
+"""Pure-Python FFmpeg command builders and low-memory segment+concat renderer.
+
+Includes universal voice denoising (afftdn), 30 fps CFR normalization, dynamic
+AI Director punch-in zooms, stacked split-screen/PiP visual overlays, compact
+callout badges, hardened ASS caption burn-in, SFX mixing, and ducked music mix.
+"""
 
 from __future__ import annotations
 
@@ -8,15 +13,24 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_DISCLAIMER = "Educational commentary only. Not financial advice."
-TRADING_AUDIO_FILTER = "highpass=f=80,loudnorm=I=-14:TP=-1.5:LRA=11"
-AUDIO_FILTER = TRADING_AUDIO_FILTER  # backwards compatibility
-PODCAST_AUDIO_FILTER = (
-    "highpass=f=80,afftdn=nf=-25,"
+TARGET_FPS = 30
+
+# Universal voice denoising + compression + loudness normalization for ALL modes and styles
+UNIVERSAL_AUDIO_FILTER = (
+    "highpass=f=85,lowpass=f=12000,afftdn=nf=-25,"
     "acompressor=threshold=-18dB:ratio=3:attack=10:release=120,"
-    "loudnorm=I=-16:TP=-1.5:LRA=11"
+    "loudnorm=I=-14:TP=-1.5:LRA=11"
 )
+TRADING_AUDIO_FILTER = UNIVERSAL_AUDIO_FILTER
+PODCAST_AUDIO_FILTER = UNIVERSAL_AUDIO_FILTER
+AUDIO_FILTER = UNIVERSAL_AUDIO_FILTER  # backwards compatibility
 
 CAPTION_BURN_FORMATS = {"reel_9x16", "yt_short"}
+
+DEFAULT_SFX_DIR = "assets/sfx"
+SFX_EXTS = {".mp3", ".wav"}
+SFX_TYPES = ("whoosh", "pop", "riser")
+DEFAULT_SFX_GAIN_DB = -14.0
 
 FONT_CANDIDATES = (
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
@@ -28,6 +42,12 @@ FONT_CANDIDATES = (
     "/System/Library/Fonts/Supplemental/Arial.ttf",
 )
 
+TAMIL_FONT_CANDIDATES = (
+    "/usr/share/fonts/truetype/noto/NotoSansTamil-Bold.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSansTamil-Regular.ttf",
+    "/usr/share/fonts/opentype/noto/NotoSansTamil-Regular.otf",
+)
+
 FORMAT_DIMENSIONS: dict[str, tuple[int, int]] = {
     "reel_9x16": (1080, 1920),
     "yt_short": (1080, 1920),
@@ -35,9 +55,15 @@ FORMAT_DIMENSIONS: dict[str, tuple[int, int]] = {
 }
 
 
+def _even(n: float) -> int:
+    val = max(2, int(round(n)))
+    return val if val % 2 == 0 else val - 1
+
+
 def get_audio_filter(mode: str = "trading") -> str:
-    """Return the FFmpeg audio mastering filter chain for trading or podcast mode."""
-    return PODCAST_AUDIO_FILTER if mode == "podcast" else TRADING_AUDIO_FILTER
+    """Return the universal denoised + compressed + normalized audio filter chain for all modes."""
+    del mode  # Universal chain applies to ALL modes and styles
+    return UNIVERSAL_AUDIO_FILTER
 
 
 def find_system_font(candidates: tuple[str, ...] = FONT_CANDIDATES) -> str | None:
@@ -48,26 +74,54 @@ def find_system_font(candidates: tuple[str, ...] = FONT_CANDIDATES) -> str | Non
     return None
 
 
+def find_tamil_font(candidates: tuple[str, ...] = TAMIL_FONT_CANDIDATES) -> str | None:
+    """Return the first available Noto Sans Tamil font path, or None if absent."""
+    for candidate in candidates:
+        if Path(candidate).is_file():
+            return candidate
+    return None
+
+
+def find_fonts_dir(default_dir: str = "/usr/share/fonts") -> str | None:
+    """Return system fonts directory when present so libass resolves Noto Sans Tamil reliably."""
+    p = Path(default_dir)
+    return str(p) if p.is_dir() else None
+
+
 def escape_drawtext(text: str) -> str:
     """Escape special characters for FFmpeg drawtext filter."""
-    escaped = text.replace("\\", "\\\\")
-    escaped = escaped.replace(":", "\\:")
-    escaped = escaped.replace("'", "\\'")
-    escaped = escaped.replace("%", "\\%")
-    return escaped
-
-
-def escape_filter_path(path: str | Path) -> str:
-    """Escape filesystem path for FFmpeg ass=/subtitles= filter arguments."""
-    text = Path(path).as_posix()
     return (
         text.replace("\\", "\\\\")
         .replace(":", "\\:")
         .replace("'", "\\'")
+        .replace("%", "\\%")
         .replace("[", "\\[")
         .replace("]", "\\]")
         .replace(",", "\\,")
+        .replace(";", "\\;")
     )
+
+
+def escape_filter_path(path: str | Path) -> str:
+    """Escape filesystem path for FFmpeg ass=/subtitles= filter arguments inside single quotes."""
+    text = Path(path).as_posix()
+    return (
+        text.replace("\\", "\\\\")
+        .replace(":", "\\:")
+        .replace("[", "\\[")
+        .replace("]", "\\]")
+        .replace(",", "\\,")
+        .replace(";", "\\;")
+        .replace("'", r"'\''")
+    )
+
+
+def build_ass_filter(ass_path: str | Path, fonts_dir: str | None = None) -> str:
+    """Build hardened FFmpeg ass= filter string with optional explicit fontsdir."""
+    escaped = escape_filter_path(ass_path)
+    if fonts_dir:
+        return f"ass='{escaped}':fontsdir='{escape_filter_path(fonts_dir)}'"
+    return f"ass='{escaped}'"
 
 
 def _disclaimer_drawtext(format_name: str, disclaimer: str, font_path: str) -> str:
@@ -85,6 +139,84 @@ def _disclaimer_drawtext(format_name: str, disclaimer: str, font_path: str) -> s
         f"box=1:boxcolor=black@0.45:boxborderw=10:"
         f"x=(w-text_w)/2:y={safe_y}"
     )
+
+
+def build_zoom_filter(
+    zooms: list[dict[str, Any]] | None,
+    width: int,
+    height: int,
+    fps: int = TARGET_FPS,
+    max_windows: int = 24,
+) -> str:
+    """Build a per-frame FFmpeg zoompan expression (d=1, exact 30fps CFR sync) for punch-in zooms."""
+    valid: list[tuple[float, float, float]] = []
+    for item in (zooms or []):
+        if not isinstance(item, dict):
+            continue
+        start = max(0.0, float(item.get("start", 0.0)))
+        end = float(item.get("end", start))
+        if end <= start + 0.15:
+            continue
+        scale = max(1.08, min(1.15, float(item.get("scale", 1.12))))
+        valid.append((start, end, scale))
+    if not valid:
+        return ""
+
+    # Nest right-to-left so FFmpeg evaluates exact active punch-in window by frame index / fps
+    expr = "1.0"
+    for start, end, scale in reversed(valid[:max_windows]):
+        expr = f"if(between(on/{fps},{start:.3f},{end:.3f}),{scale:.3f},{expr})"
+    return (
+        f"zoompan=z='{expr}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+        f"d=1:s={width}x{height}:fps={fps},setsar=1,format=yuv420p"
+    )
+
+
+def build_callout_filters(
+    callouts: list[dict[str, Any]] | None,
+    format_name: str,
+    font_path: str | None,
+    max_callouts: int = 12,
+) -> list[str]:
+    """Build compact dark-mode upper-middle callout drawtext filters (never blocks speaker face)."""
+    if not callouts or not font_path:
+        return []
+    font_esc = escape_drawtext(font_path)
+    is_vertical = format_name in {"reel_9x16", "yt_short"}
+    title_y = 250 if is_vertical else 58
+    sub_y = 302 if is_vertical else 104
+    title_size = 34 if is_vertical else 28
+    sub_size = 24 if is_vertical else 22
+
+    filters: list[str] = []
+    for item in callouts[:max_callouts]:
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title") or "").strip()[:36]
+        if not title:
+            continue
+        subtitle = str(item.get("subtitle") or "").strip()[:54]
+        start = max(0.0, float(item.get("start", 0.0)))
+        end = float(item.get("end", start + 2.5))
+        if end <= start + 0.2:
+            continue
+        enable = f"between(t,{start:.3f},{end:.3f})"
+        t_esc = escape_drawtext(title.upper())
+        filters.append(
+            f"drawtext=fontfile='{font_esc}':text='{t_esc}':"
+            f"fontcolor=0x38bdf8:fontsize={title_size}:"
+            f"box=1:boxcolor=0x0f172a@0.86:boxborderw=12:"
+            f"x=(w-text_w)/2:y={title_y}:enable='{enable}'"
+        )
+        if subtitle:
+            s_esc = escape_drawtext(subtitle)
+            filters.append(
+                f"drawtext=fontfile='{font_esc}':text='{s_esc}':"
+                f"fontcolor=white@0.95:fontsize={sub_size}:"
+                f"box=1:boxcolor=0x0f172a@0.82:boxborderw=8:"
+                f"x=(w-text_w)/2:y={sub_y}:enable='{enable}'"
+            )
+    return filters
 
 
 def build_video_filter(
@@ -149,15 +281,12 @@ def build_video_filter(
         else:
             warnings.append("No system font found; skipping disclaimer drawtext overlay.")
 
-    if post_ops:
-        ops_str = ",".join(post_ops)
-        if in_label:
-            return f"{base_filter};{in_label}{ops_str}[vout]", warnings
-        return f"{base_filter},{ops_str}", warnings
+    post_ops.append("setpts=PTS-STARTPTS")
 
+    ops_str = ",".join(post_ops)
     if in_label:
-        return f"{base_filter};{in_label}null[vout]", warnings
-    return base_filter, warnings
+        return f"{base_filter};{in_label}{ops_str}[vout]", warnings
+    return f"{base_filter},{ops_str}", warnings
 
 
 def build_segment_cmd(
@@ -173,8 +302,9 @@ def build_segment_cmd(
     mode: str = "trading",
     audio_filter: str | None = None,
     video_grade: str = "",
+    fps: int = TARGET_FPS,
 ) -> tuple[list[str], list[str]]:
-    """Build FFmpeg command for trimming and encoding one low-memory segment."""
+    """Build FFmpeg command for trimming and encoding one low-memory 30fps CFR segment."""
     vfilter, warnings = build_video_filter(
         format_name=format_name,
         chart_crop=chart_crop,
@@ -183,7 +313,8 @@ def build_segment_cmd(
         video_grade=video_grade,
     )
     uses_complex = "[vout]" in vfilter
-    af = audio_filter if audio_filter is not None else get_audio_filter(mode)
+    af_base = audio_filter if audio_filter is not None else get_audio_filter(mode)
+    af_chain = f"{af_base},asetpts=PTS-STARTPTS" if af_base else "asetpts=PTS-STARTPTS"
 
     cmd = [
         "ffmpeg",
@@ -203,11 +334,15 @@ def build_segment_cmd(
         cmd.extend(["-vf", vfilter, "-map", "0:v:0"])
 
     if has_audio:
-        cmd.extend(["-map", "0:a:0?", "-af", af, "-c:a", "aac", "-b:a", "192k"])
+        cmd.extend(["-map", "0:a:0?", "-af", af_chain, "-c:a", "aac", "-b:a", "192k"])
     else:
         cmd.append("-an")
 
     cmd.extend([
+        "-fps_mode",
+        "cfr",
+        "-r",
+        str(fps),
         "-c:v",
         "libx264",
         "-preset",
@@ -224,11 +359,13 @@ def build_segment_cmd(
 
 
 def build_concat_cmd(concat_list_path: str | Path, output_path: str | Path) -> list[str]:
-    """Build FFmpeg concat demuxer command to join rendered segments cleanly."""
+    """Build FFmpeg concat demuxer command to join CFR segments cleanly."""
     return [
         "ffmpeg",
         "-y",
         "-hide_banner",
+        "-fflags",
+        "+genpts",
         "-f",
         "concat",
         "-safe",
@@ -243,6 +380,53 @@ def build_concat_cmd(concat_list_path: str | Path, output_path: str | Path) -> l
     ]
 
 
+def _build_overlay_placement(
+    input_idx: int,
+    ov: dict[str, Any],
+    width: int,
+    height: int,
+    format_name: str,
+    idx: int,
+) -> tuple[str, str]:
+    """Return (prep_filter, overlay_expr) for fullscreen, split_top, or pip visual overlays."""
+    start = max(0.0, float(ov.get("start", 0.0)))
+    dur = max(0.1, float(ov.get("duration", 3.0)))
+    end = start + dur
+    layout = str(ov.get("layout") or "fullscreen").strip().lower()
+    br_label = f"br{idx}"
+
+    if layout == "split_top":
+        top_h = _even(height * 0.42)
+        prep = (
+            f"[{input_idx}:v]scale={width}:{top_h}:force_original_aspect_ratio=increase,"
+            f"crop={width}:{top_h},setsar=1,"
+            f"drawbox=x=0:y={top_h - 4}:w={width}:h=4:color=0x38bdf8@0.9:t=fill,"
+            f"trim=duration={dur:.3f},setpts=PTS-STARTPTS+{start:.3f}/TB[{br_label}]"
+        )
+        pos_expr = f"overlay=x=0:y=0:enable='between(t,{start:.3f},{end:.3f})':eof_action=pass"
+    elif layout == "pip":
+        side = _even(min(width * 0.36, height * 0.36))
+        is_vert = format_name in {"reel_9x16", "yt_short"}
+        px = "W-w-50" if is_vert else "W-w-48"
+        py = "220" if is_vert else "48"
+        prep = (
+            f"[{input_idx}:v]scale={side}:{side}:force_original_aspect_ratio=increase,"
+            f"crop={side}:{side},setsar=1,"
+            f"pad=iw+6:ih+6:3:3:color=0x38bdf8@0.85,"
+            f"trim=duration={dur:.3f},setpts=PTS-STARTPTS+{start:.3f}/TB[{br_label}]"
+        )
+        pos_expr = f"overlay=x={px}:y={py}:enable='between(t,{start:.3f},{end:.3f})':eof_action=pass"
+    else:
+        prep = (
+            f"[{input_idx}:v]scale={width}:{height}:force_original_aspect_ratio=increase,"
+            f"crop={width}:{height},setsar=1,trim=duration={dur:.3f},"
+            f"setpts=PTS-STARTPTS+{start:.3f}/TB[{br_label}]"
+        )
+        pos_expr = f"overlay=0:0:enable='between(t,{start:.3f},{end:.3f})':eof_action=pass"
+
+    return prep, pos_expr
+
+
 def build_post_overlay_cmd(
     base_video_path: str | Path,
     output_path: str | Path,
@@ -251,61 +435,82 @@ def build_post_overlay_cmd(
     ass_path: str | Path | None = None,
     disclaimer: str = "",
     font_path: str | None = None,
+    zooms: list[dict[str, Any]] | None = None,
+    callouts: list[dict[str, Any]] | None = None,
+    fonts_dir: str | None = None,
+    has_audio: bool = True,
+    fps: int = TARGET_FPS,
 ) -> list[str]:
-    """Build FFmpeg command overlaying B-roll clips and burning .ass captions after silence-cut."""
+    """Build FFmpeg 30fps CFR post-concat pass executing zooms, stacked visuals, callouts, and ASS burn-in."""
     if format_name not in FORMAT_DIMENSIONS:
         raise ValueError(f"Unsupported format '{format_name}'. Expected one of {sorted(FORMAT_DIMENSIONS)}")
 
     width, height = FORMAT_DIMENSIONS[format_name]
     overlays = [ov for ov in (broll_overlays or []) if ov.get("path") and float(ov.get("duration", 0)) > 0]
     burn_ass = bool(ass_path) and format_name in CAPTION_BURN_FORMATS
+    zoom_filter = build_zoom_filter(zooms, width=width, height=height, fps=fps)
+    callout_filters = build_callout_filters(callouts, format_name=format_name, font_path=font_path)
 
     cmd = ["ffmpeg", "-y", "-hide_banner", "-i", str(base_video_path)]
     for ov in overlays:
         cmd.extend(["-i", str(ov["path"])])
 
     if not overlays:
-        simple_filters: list[str] = []
+        simple_filters: list[str] = ["setpts=PTS-STARTPTS"]
+        if zoom_filter:
+            simple_filters.append(zoom_filter)
+        simple_filters.extend(callout_filters)
+        if disclaimer and disclaimer.strip() and font_path:
+            simple_filters.append(_disclaimer_drawtext(format_name, disclaimer, font_path))
         if burn_ass and ass_path is not None:
-            simple_filters.append(f"ass='{escape_filter_path(ass_path)}'")
-        if simple_filters:
-            cmd.extend(["-vf", ",".join(simple_filters)])
-        cmd.extend(["-map", "0:v:0", "-map", "0:a:0?", "-c:a", "copy"])
+            simple_filters.append(build_ass_filter(ass_path, fonts_dir=fonts_dir))
+        cmd.extend(["-vf", ",".join(simple_filters), "-map", "0:v:0"])
     else:
         chain_parts: list[str] = []
-        cur_label = "0:v"
+        base_pre = ["setpts=PTS-STARTPTS"]
+        if zoom_filter:
+            base_pre.append(zoom_filter)
+        chain_parts.append(f"[0:v]{','.join(base_pre)}[vbase]")
+        cur_label = "vbase"
+
         for idx, ov in enumerate(overlays):
-            in_idx = idx + 1
-            start = max(0.0, float(ov.get("start", 0.0)))
-            dur = max(0.1, float(ov.get("duration", 3.0)))
-            end = start + dur
-            br_label = f"br{idx}"
+            prep, pos_expr = _build_overlay_placement(
+                input_idx=idx + 1,
+                ov=ov,
+                width=width,
+                height=height,
+                format_name=format_name,
+                idx=idx,
+            )
             out_label = f"ov{idx}"
-            chain_parts.append(
-                f"[{in_idx}:v]scale={width}:{height}:force_original_aspect_ratio=increase,"
-                f"crop={width}:{height},setsar=1,trim=duration={dur:.3f},"
-                f"setpts=PTS-STARTPTS+{start:.3f}/TB[{br_label}]"
-            )
-            chain_parts.append(
-                f"[{cur_label}][{br_label}]overlay=0:0:enable='between(t,{start:.3f},{end:.3f})':"
-                f"eof_action=pass[{out_label}]"
-            )
+            chain_parts.append(prep)
+            chain_parts.append(f"[{cur_label}][br{idx}]{pos_expr}[{out_label}]")
             cur_label = out_label
 
         tail_filters: list[str] = []
+        tail_filters.extend(callout_filters)
         if disclaimer and disclaimer.strip() and font_path:
             tail_filters.append(_disclaimer_drawtext(format_name, disclaimer, font_path))
         if burn_ass and ass_path is not None:
-            tail_filters.append(f"ass='{escape_filter_path(ass_path)}'")
+            tail_filters.append(build_ass_filter(ass_path, fonts_dir=fonts_dir))
 
         if tail_filters:
             chain_parts.append(f"[{cur_label}]{','.join(tail_filters)}[vfinal]")
         else:
             chain_parts.append(f"[{cur_label}]null[vfinal]")
 
-        cmd.extend(["-filter_complex", ";".join(chain_parts), "-map", "[vfinal]", "-map", "0:a:0?", "-c:a", "copy"])
+        cmd.extend(["-filter_complex", ";".join(chain_parts), "-map", "[vfinal]"])
+
+    if has_audio:
+        cmd.extend(["-map", "0:a:0?", "-af", "asetpts=PTS-STARTPTS", "-c:a", "aac", "-b:a", "192k"])
+    else:
+        cmd.append("-an")
 
     cmd.extend([
+        "-fps_mode",
+        "cfr",
+        "-r",
+        str(fps),
         "-c:v",
         "libx264",
         "-preset",
@@ -329,8 +534,13 @@ def apply_post_overlays(
     ass_path: str | Path | None = None,
     disclaimer: str = "",
     font_path: str | None = None,
+    zooms: list[dict[str, Any]] | None = None,
+    callouts: list[dict[str, Any]] | None = None,
+    fonts_dir: str | None = None,
+    has_audio: bool = True,
+    fps: int = TARGET_FPS,
 ) -> dict[str, Any]:
-    """Run FFmpeg post-concat pass to overlay B-roll clips and burn .ass captions."""
+    """Run FFmpeg post-concat pass to apply zooms, stacked visuals, callouts, and burn .ass captions."""
     ffmpeg_bin = shutil.which("ffmpeg")
     if not ffmpeg_bin:
         return {
@@ -340,10 +550,17 @@ def apply_post_overlays(
                 {
                     "stage": f"overlay:{format_name}",
                     "reason": "ffmpeg is not installed in PATH",
-                    "detail": "Cannot overlay B-roll or burn captions",
+                    "detail": "Cannot overlay B-roll, zooms, or burn captions",
                 }
             ],
         }
+
+    resolved_ass: str | Path | None = ass_path
+    if ass_path:
+        ass_candidate = Path(ass_path)
+        if ass_candidate.is_file():
+            resolved_ass = ass_candidate.resolve()
+    resolved_fonts_dir = fonts_dir if fonts_dir is not None else find_fonts_dir()
 
     out_path = Path(output_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -352,9 +569,14 @@ def apply_post_overlays(
         output_path=out_path,
         format_name=format_name,
         broll_overlays=broll_overlays,
-        ass_path=ass_path,
+        ass_path=resolved_ass,
         disclaimer=disclaimer,
         font_path=font_path,
+        zooms=zooms,
+        callouts=callouts,
+        fonts_dir=resolved_fonts_dir,
+        has_audio=has_audio,
+        fps=fps,
     )
     cmd[0] = ffmpeg_bin
     try:
@@ -376,6 +598,145 @@ def apply_post_overlays(
     return {"ok": True, "output_path": str(out_path), "blocked": []}
 
 
+def find_sfx_map(sfx_dir: str | Path = DEFAULT_SFX_DIR) -> dict[str, Path]:
+    """Discover available SFX files (whoosh, pop, riser) inside assets/sfx/."""
+    directory = Path(sfx_dir)
+    if not directory.is_dir():
+        return {}
+    mapping: dict[str, Path] = {}
+    for entry in sorted(directory.iterdir()):
+        if not entry.is_file() or entry.suffix.lower() not in SFX_EXTS or entry.stat().st_size == 0:
+            continue
+        stem = entry.stem.strip().lower()
+        for sfx_name in SFX_TYPES:
+            if stem == sfx_name and sfx_name not in mapping:
+                mapping[sfx_name] = entry
+    return mapping
+
+
+def build_sfx_mix_cmd(
+    video_path: str | Path,
+    sfx_cues: list[dict[str, Any]],
+    sfx_map: dict[str, Path],
+    output_path: str | Path,
+    default_gain_db: float = DEFAULT_SFX_GAIN_DB,
+    max_cues: int = 24,
+) -> list[str]:
+    """Build FFmpeg command mixing matching SFX cues (whoosh, pop, riser) via adelay at -14dB."""
+    matched: list[tuple[float, float, Path]] = []
+    for cue in (sfx_cues or []):
+        if not isinstance(cue, dict):
+            continue
+        sfx_type = str(cue.get("type") or "").strip().lower()
+        if sfx_type not in sfx_map:
+            continue
+        cue_time = max(0.0, float(cue.get("time", cue.get("start", 0.0))))
+        gain_db = float(cue.get("gain_db", default_gain_db))
+        matched.append((cue_time, gain_db, sfx_map[sfx_type]))
+        if len(matched) >= max_cues:
+            break
+
+    if not matched:
+        return []
+
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-i", str(video_path)]
+    filter_parts: list[str] = []
+    mix_labels = ["[0:a]"]
+    for idx, (cue_time, gain_db, sfx_path) in enumerate(matched):
+        cmd.extend(["-i", str(sfx_path)])
+        delay_ms = max(0, int(round(cue_time * 1000)))
+        in_idx = idx + 1
+        label = f"sfx{idx}"
+        filter_parts.append(
+            f"[{in_idx}:a]volume={gain_db:g}dB,adelay={delay_ms}|{delay_ms},aresample=async=1[{label}]"
+        )
+        mix_labels.append(f"[{label}]")
+
+    total_inputs = 1 + len(matched)
+    filter_parts.append(
+        f"{''.join(mix_labels)}amix=inputs={total_inputs}:duration=first:dropout_transition=0:normalize=0,"
+        f"asetpts=PTS-STARTPTS[aout]"
+    )
+    cmd.extend([
+        "-filter_complex",
+        ";".join(filter_parts),
+        "-map",
+        "0:v:0",
+        "-map",
+        "[aout]",
+        "-c:v",
+        "copy",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "192k",
+        "-movflags",
+        "+faststart",
+        str(output_path),
+    ])
+    return cmd
+
+
+def mix_sfx_cues(
+    video_path: str | Path,
+    sfx_cues: list[dict[str, Any]] | None,
+    output_path: str | Path,
+    sfx_dir: str | Path = DEFAULT_SFX_DIR,
+    default_gain_db: float = DEFAULT_SFX_GAIN_DB,
+) -> dict[str, Any]:
+    """Mix matching SFX clips from assets/sfx/ at edit_plan sfx_cues; skip cleanly if empty."""
+    sfx_map = find_sfx_map(sfx_dir)
+    if not sfx_map or not sfx_cues:
+        return {"ok": True, "skipped": True, "mixed_count": 0, "output_path": str(output_path), "blocked": []}
+
+    cmd = build_sfx_mix_cmd(
+        video_path=video_path,
+        sfx_cues=sfx_cues,
+        sfx_map=sfx_map,
+        output_path=output_path,
+        default_gain_db=default_gain_db,
+    )
+    if not cmd:
+        return {"ok": True, "skipped": True, "mixed_count": 0, "output_path": str(output_path), "blocked": []}
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        return {
+            "ok": False,
+            "skipped": False,
+            "mixed_count": 0,
+            "output_path": str(output_path),
+            "blocked": [{"stage": "sfx", "reason": "ffmpeg is not installed in PATH", "detail": ""}],
+        }
+
+    out_path = Path(output_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    cmd[0] = ffmpeg_bin
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    except Exception as exc:
+        return {
+            "ok": False,
+            "skipped": False,
+            "mixed_count": 0,
+            "output_path": str(out_path),
+            "blocked": [{"stage": "sfx", "reason": "SFX mix failed", "detail": str(exc)[:300]}],
+        }
+    if proc.returncode != 0 or not out_path.exists():
+        err = (proc.stderr or proc.stdout or "Unknown ffmpeg error").strip()
+        return {
+            "ok": False,
+            "skipped": False,
+            "mixed_count": 0,
+            "output_path": str(out_path),
+            "blocked": [{"stage": "sfx", "reason": "SFX mix error", "detail": err[-300:]}],
+        }
+    mixed_count = sum(
+        1 for c in sfx_cues if isinstance(c, dict) and str(c.get("type") or "").strip().lower() in sfx_map
+    )
+    return {"ok": True, "skipped": False, "mixed_count": mixed_count, "output_path": str(out_path), "blocked": []}
+
+
 def build_music_mix_cmd(
     video_path: str | Path,
     music_path: str | Path,
@@ -386,7 +747,8 @@ def build_music_mix_cmd(
     filter_complex = (
         f"[1:a]volume={music_volume_db:g}dB,aresample=async=1[bg_raw];"
         f"[bg_raw][0:a]sidechaincompress=threshold=0.05:ratio=6:attack=20:release=250[bg_duck];"
-        f"[0:a][bg_duck]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]"
+        f"[0:a][bg_duck]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,"
+        f"asetpts=PTS-STARTPTS[aout]"
     )
     return [
         "ffmpeg",
@@ -466,8 +828,9 @@ def render_format(
     mode: str = "trading",
     audio_filter: str | None = None,
     video_grade: str = "",
+    fps: int = TARGET_FPS,
 ) -> dict[str, Any]:
-    """Render one target format using low-memory segment trimming + concat demuxer."""
+    """Render one target format using low-memory CFR 30fps segment trimming + concat demuxer."""
     warnings: list[str] = []
     blocked: list[dict[str, str]] = []
     commands: list[list[str]] = []
@@ -521,6 +884,7 @@ def render_format(
             mode=mode,
             audio_filter=audio_filter,
             video_grade=video_grade,
+            fps=fps,
         )
         cmd[0] = ffmpeg_bin
         commands.append(cmd)

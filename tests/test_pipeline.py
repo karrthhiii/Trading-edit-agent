@@ -1,17 +1,23 @@
-"""Unit tests for the ₹0 / $0 cloud-only trading & podcast video-editing pipeline."""
+"""Unit tests for the ₹0 / $0 cloud-only Tamil/English/Tanglish video-editing pipeline."""
 
 from __future__ import annotations
 
 import json
-import os
 import tempfile
 import time
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
 import run_batch
-from pipeline import broll, captions, ingest, qc, render, silence_cut, styles
+from pipeline import broll, captions, director, ingest, qc, render, silence_cut, styles, visual_generator
+
+EXPECTED_UNIVERSAL_AF = (
+    "highpass=f=85,lowpass=f=12000,afftdn=nf=-25,"
+    "acompressor=threshold=-18dB:ratio=3:attack=10:release=120,"
+    "loudnorm=I=-14:TP=-1.5:LRA=11"
+)
 
 
 class TestIngest(unittest.TestCase):
@@ -166,6 +172,7 @@ class TestRenderBuilders(unittest.TestCase):
         self.assertIn("boxblur", vfilter)
         self.assertIn("drawtext=", vfilter)
         self.assertIn("y=150", vfilter)
+        self.assertIn("setpts=PTS-STARTPTS", vfilter)
         self.assertNotIn("h-th-240", vfilter)
         self.assertEqual(warnings, [])
 
@@ -177,6 +184,7 @@ class TestRenderBuilders(unittest.TestCase):
             font_path=None,
         )
         self.assertIn("scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920", vfilter)
+        self.assertIn("setpts=PTS-STARTPTS", vfilter)
         self.assertNotIn("drawtext=", vfilter)
         self.assertTrue(len(warnings) == 1)
 
@@ -194,16 +202,23 @@ class TestRenderBuilders(unittest.TestCase):
         self.assertEqual(warnings, [])
         joined = " ".join(cmd)
         self.assertIn("1920:1080", joined)
-        self.assertIn("highpass=f=80,loudnorm=I=-14:TP=-1.5:LRA=11", joined)
+        self.assertIn(EXPECTED_UNIVERSAL_AF, joined)
+        self.assertIn("asetpts=PTS-STARTPTS", joined)
+        self.assertIn("setpts=PTS-STARTPTS", joined)
+        self.assertIn("-fps_mode cfr -r 30", joined)
         self.assertIn("-c:a aac -b:a 192k", joined)
         self.assertIn("-c:v libx264 -preset veryfast -crf 22 -pix_fmt yuv420p -movflags +faststart", joined)
 
         concat_cmd = render.build_concat_cmd("tmp/segments/yt_talk/concat_list.txt", "out/ep/out.mp4")
+        self.assertIn("-fflags", concat_cmd)
+        self.assertIn("+genpts", concat_cmd)
         self.assertIn("-f", concat_cmd)
         self.assertIn("concat", concat_cmd)
         self.assertIn("+faststart", concat_cmd)
 
-    def test_podcast_mode_audio_and_blank_disclaimer(self) -> None:
+    def test_universal_afftdn_denoising_for_podcast_and_trading(self) -> None:
+        for mode in ("trading", "podcast"):
+            self.assertEqual(render.get_audio_filter(mode), EXPECTED_UNIVERSAL_AF)
         cmd, warnings = render.build_segment_cmd(
             source_path="tmp/pod.mp4",
             start=0.0,
@@ -218,50 +233,118 @@ class TestRenderBuilders(unittest.TestCase):
         self.assertEqual(warnings, [])
         joined = " ".join(cmd)
         self.assertNotIn("drawtext=", joined)
-        self.assertIn(
-            "highpass=f=80,afftdn=nf=-25,acompressor=threshold=-18dB:ratio=3:attack=10:release=120,loudnorm=I=-16:TP=-1.5:LRA=11",
-            joined,
-        )
+        self.assertIn(EXPECTED_UNIVERSAL_AF, joined)
+        self.assertIn("-fps_mode cfr -r 30", joined)
 
     def test_post_overlay_cmd_with_broll_and_ass(self) -> None:
         cmd = render.build_post_overlay_cmd(
             base_video_path="tmp/base.mp4",
             output_path="out/ep/final.mp4",
             format_name="reel_9x16",
-            broll_overlays=[{"path": "tmp/broll.mp4", "start": 1.0, "duration": 2.0}],
+            broll_overlays=[{"path": "tmp/broll.mp4", "start": 1.0, "duration": 2.0, "layout": "fullscreen"}],
             ass_path="out/ep/ep_short_form.ass",
             disclaimer="Educational commentary only. Not financial advice.",
             font_path="/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            fonts_dir="/usr/share/fonts",
         )
         joined = " ".join(cmd)
         self.assertIn("-filter_complex", joined)
         self.assertIn("between(t,1.000,3.000)", joined)
-        self.assertIn("ass='out/ep/ep_short_form.ass'", joined)
+        self.assertIn("ass='out/ep/ep_short_form.ass':fontsdir='/usr/share/fonts'", joined)
         self.assertIn("drawtext=", joined)
-        self.assertIn("-c:a copy", joined)
+        self.assertIn("setpts=PTS-STARTPTS", joined)
+        self.assertIn("asetpts=PTS-STARTPTS", joined)
+        self.assertIn("-fps_mode cfr -r 30", joined)
+        self.assertIn("-c:a aac -b:a 192k", joined)
+
+    def test_stacked_layouts_zooms_callouts_and_ass_escaping(self) -> None:
+        escaped = render.escape_filter_path("/tmp/a:b [c],d;e'f.ass")
+        self.assertIn(r"\:", escaped)
+        self.assertIn(r"\[", escaped)
+        self.assertIn(r"\]", escaped)
+        self.assertIn(r"\,", escaped)
+        self.assertIn(r"\;", escaped)
+        self.assertIn(r"'\''", escaped)
+
+        cmd = render.build_post_overlay_cmd(
+            base_video_path="tmp/base.mp4",
+            output_path="out/ep/stacked.mp4",
+            format_name="reel_9x16",
+            broll_overlays=[
+                {"path": "tmp/top.mp4", "start": 1.0, "duration": 3.0, "layout": "split_top"},
+                {"path": "tmp/pip.mp4", "start": 5.0, "duration": 3.0, "layout": "pip"},
+            ],
+            zooms=[{"start": 2.0, "end": 4.0, "scale": 1.12}],
+            callouts=[{"start": 1.0, "end": 3.0, "title": "Liquidity Sweep", "subtitle": "Wait for candle close"}],
+            ass_path="out/ep/ep_short_form.ass",
+            font_path="/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        )
+        joined = " ".join(cmd)
+        self.assertIn("zoompan=z='if(between(on/30,2.000,4.000),1.120,1.0)'", joined)
+        self.assertIn("scale=1080:806", joined)  # split_top 42% band
+        self.assertIn("scale=388:388", joined)   # pip square card
+        self.assertIn("overlay=x=W-w-50:y=220", joined)
+        self.assertIn("LIQUIDITY SWEEP", joined)
+        self.assertIn("Wait for candle close", joined)
+        self.assertIn("y=250", joined)
+        self.assertIn("-fps_mode cfr -r 30", joined)
+
+    def test_sfx_mix_cmd_and_empty_folder_skip(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            empty_dir = Path(td) / "sfx_empty"
+            empty_dir.mkdir()
+            skip_res = render.mix_sfx_cues("in.mp4", [{"time": 1.0, "type": "whoosh"}], "out.mp4", sfx_dir=empty_dir)
+            self.assertTrue(skip_res["ok"])
+            self.assertTrue(skip_res["skipped"])
+
+            sfx_dir = Path(td) / "sfx"
+            sfx_dir.mkdir()
+            for name in ("whoosh.mp3", "pop.mp3", "riser.mp3"):
+                (sfx_dir / name).write_bytes(b"ID3fake")
+            sfx_map = render.find_sfx_map(sfx_dir)
+            self.assertEqual(set(sfx_map.keys()), {"whoosh", "pop", "riser"})
+
+            cmd = render.build_sfx_mix_cmd(
+                "in.mp4",
+                [
+                    {"time": 1.5, "type": "whoosh"},
+                    {"time": 3.25, "type": "pop"},
+                    {"time": 5.0, "type": "riser"},
+                ],
+                sfx_map,
+                "out.mp4",
+            )
+            joined = " ".join(cmd)
+            self.assertIn("volume=-14dB,adelay=1500|1500", joined)
+            self.assertIn("volume=-14dB,adelay=3250|3250", joined)
+            self.assertIn("volume=-14dB,adelay=5000|5000", joined)
+            self.assertIn("amix=inputs=4:duration=first", joined)
+            self.assertIn("-c:v copy", joined)
 
 
 class TestCaptions(unittest.TestCase):
-    def test_glossary_prompt_loads_trading_terms(self) -> None:
+    def test_default_model_small_and_tanglish_glossary(self) -> None:
+        self.assertEqual(captions.DEFAULT_MODEL_SIZE, "small")
         prompt = captions.load_glossary_prompt("config/trading_glossary.txt")
-        for term in ("XAUUSD", "ICT", "SMC", "FVG", "Order Block", "Liquidity Sweep", "SL", "TP", "R:R", "Breakeven"):
+        for term in (
+            "XAUUSD", "ICT", "SMC", "FVG", "Order Block", "Liquidity Sweep",
+            "SL", "TP", "R:R", "Breakeven", "Market open aagumbothu", "liquidity sweep paarunga",
+        ):
             self.assertIn(term, prompt)
 
-    def test_phrase_chunking_and_srt_ass_safe_zones(self) -> None:
+    def test_phrase_chunking_and_srt_ass_safe_zones_and_languages(self) -> None:
         segments = [
             {
                 "start": 0.0,
                 "end": 3.0,
-                "text": "Watch the XAUUSD FVG liquidity sweep before SL",
+                "text": "Market open aagumbothu liquidity sweep paarunga",
                 "words": [
-                    {"word": "Watch", "start": 0.0, "end": 0.3},
-                    {"word": "the", "start": 0.3, "end": 0.5},
-                    {"word": "XAUUSD", "start": 0.5, "end": 0.9},
-                    {"word": "FVG", "start": 0.9, "end": 1.3},
-                    {"word": "liquidity", "start": 1.3, "end": 1.8},
-                    {"word": "sweep", "start": 1.8, "end": 2.2},
-                    {"word": "before", "start": 2.2, "end": 2.6},
-                    {"word": "SL", "start": 2.6, "end": 3.0},
+                    {"word": "Market", "start": 0.0, "end": 0.4},
+                    {"word": "open", "start": 0.4, "end": 0.8},
+                    {"word": "aagumbothu", "start": 0.8, "end": 1.4},
+                    {"word": "liquidity", "start": 1.4, "end": 2.0},
+                    {"word": "sweep", "start": 2.0, "end": 2.5},
+                    {"word": "paarunga", "start": 2.5, "end": 3.0},
                 ],
             }
         ]
@@ -272,28 +355,152 @@ class TestCaptions(unittest.TestCase):
 
         srt = captions.phrases_to_srt(phrases)
         self.assertIn("00:00:00,000 -->", srt)
-        self.assertIn("XAUUSD", srt)
+        self.assertIn("aagumbothu", srt)
 
-        # Force tiny margins and confirm safe-zone clamping enforces bottom>=280, top>=180, sides>=70
-        ass = captions.phrases_to_ass(
+        # Force tiny margins and confirm safe-zone clamping enforces bottom>=300, top>=180, sides>=70
+        ass_tanglish = captions.phrases_to_ass(
             phrases,
             margin_left=10,
             margin_right=20,
             margin_top=50,
             margin_bottom=100,
+            caption_language="tanglish",
         )
-        self.assertIn("PlayResX: 1080", ass)
-        self.assertIn("PlayResY: 1920", ass)
-        self.assertIn("SafeZone Top>=180 Bottom>=280 Left>=70 Right>=70", ass)
-        self.assertIn(",70,70,280,1", ass)
-        self.assertIn("Dialogue: 0,0:00:00.00,", ass)
-        self.assertIn(r"\c&H0000E5FF&", ass)
+        self.assertIn("PlayResX: 1080", ass_tanglish)
+        self.assertIn("PlayResY: 1920", ass_tanglish)
+        self.assertIn("Style: MobileSafe,DejaVu Sans,", ass_tanglish)
+        self.assertIn("SafeZone Top>=180 Bottom>=300 Left>=70 Right>=70", ass_tanglish)
+        self.assertIn(",70,70,300,1", ass_tanglish)
+        self.assertIn("Dialogue: 0,0:00:00.00,", ass_tanglish)
+        self.assertIn(r"\t(\fscx112\fscy112)", ass_tanglish)
+        self.assertIn(r"{\r}", ass_tanglish)
+
+        # English uses DejaVu Sans
+        ass_en = captions.phrases_to_ass(phrases, caption_language="english")
+        self.assertIn("Style: MobileSafe,DejaVu Sans,", ass_en)
+
+        # Tamil Unicode uses Noto Sans Tamil and skips uppercasing
+        tamil_phrases = [{"start": 0.0, "end": 1.2, "text": "மார்க்கெட் ஓபன் பாருங்க"}]
+        ass_ta = captions.phrases_to_ass(tamil_phrases, caption_language="tamil", uppercase=True)
+        self.assertIn("Style: MobileSafe,Noto Sans Tamil,", ass_ta)
+        self.assertIn("மார்க்கெட் ஓபன் பாருங்க", ass_ta)
+
+        # Denoised wav extraction command includes afftdn
+        wav_cmd = " ".join(captions.build_extract_audio_cmd("in.mp4", "out.wav", denoise=True))
+        self.assertIn("afftdn=nf=-25", wav_cmd)
+        self.assertIn("16000", wav_cmd)
 
     def test_missing_faster_whisper_returns_blocked(self) -> None:
         with mock.patch.dict("sys.modules", {"faster_whisper": None}):
             res = captions.generate_captions("tmp/missing.mp4", "out/ep", "ep_short_form")
         self.assertFalse(res["ok"])
         self.assertEqual(res["blocked"][0]["stage"], "captions")
+        self.assertEqual(res["caption_line_count"], 0)
+
+
+class TestDirector(unittest.TestCase):
+    def setUp(self) -> None:
+        self.words_data = {
+            "detected_language": "ta",
+            "phrases": [
+                {"start": 0.0, "end": 2.0, "text": "market open ago bothu", "words": []},
+                {"start": 2.0, "end": 4.2, "text": "liquid sweep parunga", "words": []},
+            ],
+        }
+
+    def test_local_fallback_when_api_key_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            res = director.create_edit_plan(
+                words_data=self.words_data,
+                episode_id="ep_local",
+                style_name="motivational",
+                caption_language="tanglish",
+                duration=25.0,
+                out_dir=td,
+                env={},
+            )
+            self.assertTrue(res["ok"])
+            plan = res["edit_plan"]
+            self.assertEqual(plan["planner"], "local_fallback")
+            self.assertEqual(plan["caption_language"], "tanglish")
+            self.assertGreaterEqual(len(plan["zooms"]), 2)
+            self.assertEqual(len(plan["cleaned_captions"]), 2)
+            self.assertTrue(Path(res["edit_plan_path"]).is_file())
+            self.assertTrue(res["warnings"])
+
+    def test_http_429_falls_back_gracefully(self) -> None:
+        err_429 = urllib.error.HTTPError("https://example.com", 429, "Too Many Requests", {}, None)
+        with mock.patch.object(director, "call_gemini_director", side_effect=err_429):
+            res = director.create_edit_plan(
+                words_data=self.words_data,
+                episode_id="ep_429",
+                style_name="lesson",
+                caption_language="tanglish",
+                duration=120.0,
+                env={"GEMINI_API_KEY": "fake-key"},
+            )
+        plan = res["edit_plan"]
+        self.assertEqual(plan["planner"], "local_fallback")
+        self.assertIn("429", plan["note"])
+        self.assertGreaterEqual(len(plan["viral_clips"]), 1)
+
+    def test_gemini_tanglish_cleanup_and_sanitization(self) -> None:
+        mock_gemini = {
+            "cleaned_captions": [
+                {"start": 0.0, "end": 2.0, "text": "Market open aagumbothu"},
+                {"start": 2.0, "end": 4.2, "text": "liquidity sweep paarunga"},
+            ],
+            "retake_cuts": [{"start": 5.0, "end": 6.0, "reason": "stutter"}],
+            "zooms": [{"start": 1.0, "end": 3.5, "scale": 1.99, "reason": "hook"}],
+            "visual_cues": [{"start": 2.0, "end": 5.0, "layout": "unknown_layout", "prompt": "Dark candlestick sweep"}],
+            "callouts": [{"start": 2.0, "end": 5.0, "title": "Liquidity Sweep", "subtitle": "Check HTF"}],
+            "sfx_cues": [{"time": 2.0, "type": "pop"}, {"time": 3.0, "type": "invalid_sfx"}],
+            "viral_clips": [{"start": 0.0, "end": 40.0, "hook_reason": "short video should drop"}],
+        }
+        with mock.patch.object(director, "call_gemini_director", return_value=mock_gemini):
+            res = director.create_edit_plan(
+                words_data=self.words_data,
+                episode_id="ep_gem",
+                style_name="lesson",
+                caption_language="tanglish",
+                duration=20.0,
+                env={"GEMINI_API_KEY": "fake-key"},
+            )
+        plan = res["edit_plan"]
+        self.assertEqual(plan["planner"], "gemini")
+        self.assertEqual(plan["cleaned_captions"][0]["text"], "Market open aagumbothu")
+        self.assertEqual(plan["zooms"][0]["scale"], 1.15)  # clamped <= 1.15
+        self.assertEqual(plan["visual_cues"][0]["layout"], "split_top")  # invalid sanitized
+        self.assertEqual(len(plan["sfx_cues"]), 1)
+        self.assertEqual(plan["viral_clips"], [])  # <=90s returns empty
+
+
+class TestVisualGenerator(unittest.TestCase):
+    def test_layout_dimensions_and_motion_cmds(self) -> None:
+        self.assertEqual(visual_generator.get_layout_dimensions("split_top", 1080, 1920), (1080, 806))
+        self.assertEqual(visual_generator.get_layout_dimensions("pip", 1080, 1920), (388, 388))
+        self.assertEqual(visual_generator.get_layout_dimensions("fullscreen", 1080, 1920), (1080, 1920))
+
+        cmd = " ".join(
+            visual_generator.build_motion_clip_cmd(
+                "still.png", "out.mp4", duration=3.0, width=1080, height=1920, motion="pan_right", layout="split_top"
+            )
+        )
+        self.assertIn("zoompan=", cmd)
+        self.assertIn("1080x806", cmd)
+        self.assertIn("-fps_mode cfr -r 30", cmd)
+        self.assertIn("setpts=PTS-STARTPTS", cmd)
+
+    def test_visual_generator_skips_cleanly_without_keys(self) -> None:
+        plan = {"visual_cues": [{"start": 1.0, "end": 4.0, "layout": "split_top", "prompt": "SMC order block"}]}
+        with tempfile.TemporaryDirectory() as td:
+            assets, blocked = visual_generator.generate_visuals_from_edit_plan(
+                plan, style_name="lesson", work_dir=td, env={}
+            )
+        self.assertEqual(blocked, [])
+        self.assertEqual(len(assets), 1)
+        self.assertEqual(assets[0]["source_type"], "skipped")
+        self.assertEqual(assets[0]["status"], "skipped")
 
 
 class TestBroll(unittest.TestCase):
@@ -302,7 +509,6 @@ class TestBroll(unittest.TestCase):
             cpath = Path(td) / "item.json"
             broll.save_cached_json(cpath, {"hits": [1, 2]})
             self.assertEqual(broll.get_cached_json(cpath, ttl_seconds=60), {"hits": [1, 2]})
-            # Expire via synthetic future timestamp
             self.assertIsNone(broll.get_cached_json(cpath, ttl_seconds=60, now=time.time() + 120))
 
     def test_pixabay_prefers_vertical_for_shorts(self) -> None:
@@ -327,7 +533,8 @@ class TestBroll(unittest.TestCase):
         chosen_land = broll.select_pixabay_video(payload, prefer_vertical=False)
         self.assertEqual(chosen_land["url"], "https://cdn/land.mp4")
 
-    def test_broll_fallback_chain_local_to_slate(self) -> None:
+    def test_broll_no_blue_slate_card_fallback(self) -> None:
+        self.assertFalse(hasattr(broll, "build_slate_card_cmd"))
         cue = {"start": 1.0, "duration": 3.0, "query": "gold chart"}
         with tempfile.TemporaryDirectory() as td:
             inbox_dir = Path(td) / "inbox"
@@ -335,19 +542,17 @@ class TestBroll(unittest.TestCase):
             local_clip = inbox_dir / "broll_gold_chart.mp4"
             local_clip.write_bytes(b"fake-video")
 
-            # (a) local file wins
             res_local = broll.resolve_cue(cue, inbox_dir=inbox_dir, work_dir=Path(td) / "w", env={})
             self.assertEqual(res_local["source_type"], "local")
             self.assertEqual(res_local["status"], "resolved")
 
-            # (b)->(c)->(d)->(e) fallback order when no local file exists
             empty_inbox = Path(td) / "empty_inbox"
             empty_inbox.mkdir()
             with mock.patch.object(broll, "fetch_pixabay_broll", return_value=None) as m_pix, \
                  mock.patch.object(broll, "fetch_coverr_broll", return_value=None) as m_cov, \
                  mock.patch.object(broll, "fetch_cloudflare_flux_still", return_value=None) as m_cf, \
-                 mock.patch.object(broll, "_run_ffmpeg_cmd", return_value=(True, "")) as m_ff:
-                res_slate = broll.resolve_cue(
+                 mock.patch.object(broll, "_run_ffmpeg_cmd") as m_ff:
+                res_skip = broll.resolve_cue(
                     cue,
                     inbox_dir=empty_inbox,
                     cache_dir=Path(td) / "cache",
@@ -362,20 +567,17 @@ class TestBroll(unittest.TestCase):
             m_pix.assert_called_once()
             m_cov.assert_called_once()
             m_cf.assert_called_once()
-            m_ff.assert_called_once()
-            self.assertEqual(res_slate["source_type"], "slate_card")
-            self.assertEqual(res_slate["status"], "resolved")
+            m_ff.assert_not_called()  # No FFmpeg blue slate card rendered!
+            self.assertEqual(res_skip["source_type"], "skipped")
+            self.assertEqual(res_skip["status"], "skipped")
+            self.assertEqual(res_skip["path"], "")
 
-    def test_ken_burns_and_slate_card_cmds(self) -> None:
+    def test_ken_burns_cmd_cfr_30fps(self) -> None:
         kb = " ".join(broll.build_ken_burns_cmd("still.png", "out.mp4", duration=3.0, width=1080, height=1920))
         self.assertIn("zoompan=", kb)
         self.assertIn("1080x1920", kb)
-
-        slate = " ".join(
-            broll.build_slate_card_cmd("slate.mp4", "Chart Setup", duration=3.0, width=1080, height=1920, font_path="/tmp/f.ttf")
-        )
-        self.assertIn("color=c=0x0f172a:s=1080x1920", slate)
-        self.assertIn("drawtext=", slate)
+        self.assertIn("-fps_mode cfr -r 30", kb)
+        self.assertIn("setpts=PTS-STARTPTS", kb)
 
 
 class TestQCAndPodcastChapters(unittest.TestCase):
@@ -414,7 +616,7 @@ class TestQCAndPodcastChapters(unittest.TestCase):
         self.assertEqual(lines, ["00:00 Intro", "02:05 Topic", "1:01:01 Wrap"])
 
 
-class TestStylesAndMusic(unittest.TestCase):
+class TestStylesMusicAndCLI(unittest.TestCase):
     def test_all_five_style_presets_configured(self) -> None:
         expected = ("lesson", "motivational", "emotional", "update", "conversation")
         self.assertEqual(styles.STYLE_NAMES, expected)
@@ -431,12 +633,10 @@ class TestStylesAndMusic(unittest.TestCase):
             self.assertEqual(cfg["music_dir"], f"assets/music/{name}")
             self.assertTrue(cfg["broll_mood_suffix"])
 
-        # Disclaimer rule: only lesson defaults to True
         self.assertTrue(styles.get_style("lesson")["show_disclaimer"])
         for other in ("motivational", "emotional", "update", "conversation"):
             self.assertFalse(styles.get_style(other)["show_disclaimer"])
 
-        # Color grades
         self.assertEqual(styles.get_style("lesson")["video_grade"], "")
         self.assertEqual(styles.get_style("update")["video_grade"], "")
         self.assertEqual(styles.get_style("conversation")["video_grade"], "")
@@ -487,6 +687,30 @@ class TestStylesAndMusic(unittest.TestCase):
             track = mdir / "focus.mp3"
             track.write_bytes(b"ID3fake")
             self.assertEqual(styles.find_music_track("motivational", root_dir=td), track)
+
+    def test_formats_filtering_and_cli_flags(self) -> None:
+        self.assertEqual(run_batch.resolve_target_formats("reel_9x16", ["reel_9x16", "yt_short", "yt_talk"]), ["reel_9x16"])
+        self.assertEqual(run_batch.resolve_target_formats("yt_talk", ["reel_9x16", "yt_short", "yt_talk"]), ["yt_talk"])
+        self.assertEqual(run_batch.resolve_target_formats("all", ["reel_9x16", "yt_short", "yt_talk"]), ["reel_9x16", "yt_short", "yt_talk"])
+
+        args = run_batch.build_parser().parse_args(
+            ["--spec", "specs/episode_01.json", "--style", "motivational", "--formats", "reel_9x16", "--caption-language", "tamil", "--dry-run"]
+        )
+        self.assertEqual(args.style, "motivational")
+        self.assertEqual(args.formats, "reel_9x16")
+        self.assertEqual(args.caption_language, "tamil")
+        self.assertTrue(args.dry_run)
+
+    def test_workflow_contains_caching_dropdowns_and_secrets(self) -> None:
+        wf_text = Path(".github/workflows/edit_batch.yml").read_text(encoding="utf-8")
+        self.assertNotIn("\t", wf_text)
+        self.assertIn("hashFiles('requirements.txt')", wf_text)
+        self.assertIn("hf-whisper-small-", wf_text)
+        self.assertIn("fonts-noto-core", wf_text)
+        self.assertIn("caption_language:", wf_text)
+        self.assertIn("formats:", wf_text)
+        for secret in ("GEMINI_API_KEY", "GEMINI_MODEL", "CF_ACCOUNT_ID", "CF_API_TOKEN", "PIXABAY_API_KEY", "COVERR_API_KEY"):
+            self.assertIn(f"secrets.{secret}", wf_text)
 
 
 if __name__ == "__main__":

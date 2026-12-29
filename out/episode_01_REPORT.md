@@ -3,28 +3,37 @@
 - **Title:** Reading Market Structure Before the Open (Educational Breakdown)
 - **Style Preset:** `motivational`
 - **Preset Mode:** `trading`
+- **Target Formats:** `reel_9x16`
+- **Caption Language:** `tanglish` (font: `DejaVu Sans`)
+- **Detected Speech Language:** `unknown` (prob=0.00)
+- **Caption Line Count:** `0` phrases / `0` ASS dialogue events
 - **Run Mode:** dry-run
 - **Status:** `DRY_RUN`
-- **Timestamp:** 2026-12-29 11:43:43 UTC
+- **Timestamp:** 2026-12-29 15:25:21 UTC
 - **Source:** `inbox/episode_01_raw.mp4`
+- **SFX Mixing:** Skipped — no whoosh/pop/riser MP3/WAV found in `assets/sfx/`
 - **Background Music:** Skipped — no MP3/WAV found in `assets/music/motivational/`
 
 ## Media Probe
 - Not probed (dry-run or source unavailable).
 
+## AI Director Plan
+- **Planner:** `local_fallback` (`deterministic-local`)
+- **Edit Plan JSON:** `(dry-run preview — not written)`
+- **Note:** Dry-run mode — no GEMINI_API_KEY set; local deterministic planner preview.
+- **Counts:** zooms=3, visual_cues=0, callouts=0, sfx_cues=3, retake_cuts=0, viral_clips=0
+
 ## EDL Files
 - None generated.
 
-## Captions (SRT / ASS)
+## Captions (SRT / ASS / Words JSON)
 - None generated.
 
-## B-Roll Assets & Licenses
-- **Cue 0** (`1.0s`, `2.0s`, `slate_card_planned`, `planned`): Local FFmpeg slate card
+## B-Roll & AI Visual Assets
+- **Cue 0** (`1.0s`, `2.0s`, `fullscreen`, `skipped`, `skipped`): Skipped — no stock/AI API key configured (no full-screen slate card)
 
 ## Outputs
 - **reel_9x16**: `out/episode_01/episode_01_reel_9x16.mp4` (`planned`)
-- **yt_short**: `out/episode_01/episode_01_yt_short.mp4` (`planned`)
-- **yt_talk**: `out/episode_01/episode_01_yt_talk.mp4` (`planned`)
 
 ## Automated QC
 - None.

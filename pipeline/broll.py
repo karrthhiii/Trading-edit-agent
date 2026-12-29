@@ -1,11 +1,11 @@
-"""Zero-cost B-roll resolver & motion fallback chain.
+"""Zero-cost B-roll resolver & motion fallback chain (no full-screen blue slate cards).
 
 Priority order:
   (a) Local files in inbox/
   (b) Pixabay free API (PIXABAY_API_KEY, 24h disk cache, local download, prefer 9:16 for shorts)
   (c) Coverr free demo API (COVERR_API_KEY, stock video only)
-  (d) Cloudflare Workers AI FLUX still (CF_ACCOUNT_ID + CF_API_TOKEN) + FFmpeg Ken Burns zoompan
-  (e) Local FFmpeg clean slate card fallback
+  (d) Cloudflare Workers AI FLUX still (CF_ACCOUNT_ID + CF_API_TOKEN) + FFmpeg 30fps CFR zoompan
+  (e) Skip cleanly (never cover the speaker with full-screen text slate boxes)
 """
 
 from __future__ import annotations
@@ -39,15 +39,6 @@ def _cache_key(prefix: str, value: str) -> str:
     return f"{prefix}_{digest}"
 
 
-def _escape_drawtext(text: str) -> str:
-    return (
-        text.replace("\\", "\\\\")
-        .replace(":", "\\:")
-        .replace("'", "\\'")
-        .replace("%", "\\%")
-    )
-
-
 def get_cached_json(cache_path: Path, ttl_seconds: int = CACHE_TTL_SECONDS, now: float | None = None) -> dict[str, Any] | None:
     """Return cached JSON dict if file exists and is within TTL."""
     if not cache_path.is_file():
@@ -70,7 +61,7 @@ def save_cached_json(cache_path: Path, payload: dict[str, Any]) -> None:
 
 
 def _http_get_json(url: str, headers: dict[str, str] | None = None, timeout: int = 30) -> dict[str, Any]:
-    req_headers = {"User-Agent": "Trading-edit-agent/0.2"}
+    req_headers = {"User-Agent": "Trading-edit-agent/0.4"}
     if headers:
         req_headers.update(headers)
     req = urllib.request.Request(url, headers=req_headers)
@@ -80,7 +71,7 @@ def _http_get_json(url: str, headers: dict[str, str] | None = None, timeout: int
 
 def _download_file(url: str, dest_path: Path, timeout: int = 60) -> Path:
     dest_path.parent.mkdir(parents=True, exist_ok=True)
-    req = urllib.request.Request(url, headers={"User-Agent": "Trading-edit-agent/0.2"})
+    req = urllib.request.Request(url, headers={"User-Agent": "Trading-edit-agent/0.4"})
     with urllib.request.urlopen(req, timeout=timeout) as resp, open(dest_path, "wb") as fh:
         shutil.copyfileobj(resp, fh, length=512 * 1024)
     if not dest_path.exists() or dest_path.stat().st_size == 0:
@@ -132,7 +123,6 @@ def select_pixabay_video(payload: dict[str, Any], prefer_vertical: bool = True) 
             height = int(info.get("height") or 0)
             is_vertical = height > width
             orient_score = 1 if (is_vertical == prefer_vertical) else 0
-            # Prefer HD (720p-1920p) without huge downloads
             max_dim = max(width, height)
             size_score = 2 if 720 <= max_dim <= 1920 else (1 if max_dim > 0 else 0)
             tier_rank = {"medium": 3, "large": 2, "small": 1, "tiny": 0}.get(tier, 0)
@@ -288,7 +278,7 @@ def fetch_cloudflare_flux_still(
         headers={
             "Authorization": f"Bearer {api_token}",
             "Content-Type": "application/json",
-            "User-Agent": "Trading-edit-agent/0.2",
+            "User-Agent": "Trading-edit-agent/0.4",
         },
         method="POST",
     )
@@ -319,14 +309,14 @@ def build_ken_burns_cmd(
     height: int = 1920,
     fps: int = 30,
 ) -> list[str]:
-    """Build FFmpeg zoompan command (slow Ken Burns push-in) to animate a still into MP4."""
+    """Build FFmpeg 30 fps CFR zoompan command (smooth Ken Burns push-in) to animate a still into MP4."""
     dur = max(0.5, float(duration))
     frames = max(1, int(round(dur * fps)))
     vf = (
         f"scale={width * 2}:{height * 2}:force_original_aspect_ratio=increase,"
         f"crop={width * 2}:{height * 2},"
         f"zoompan=z='min(zoom+0.0015,1.15)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
-        f"d={frames}:s={width}x{height}:fps={fps},format=yuv420p"
+        f"d={frames}:s={width}x{height}:fps={fps},setpts=PTS-STARTPTS,format=yuv420p"
     )
     return [
         "ffmpeg",
@@ -340,6 +330,10 @@ def build_ken_burns_cmd(
         vf,
         "-t",
         f"{dur:.3f}",
+        "-fps_mode",
+        "cfr",
+        "-r",
+        str(fps),
         "-an",
         "-c:v",
         "libx264",
@@ -347,54 +341,6 @@ def build_ken_burns_cmd(
         "veryfast",
         "-crf",
         "22",
-        "-pix_fmt",
-        "yuv420p",
-        "-movflags",
-        "+faststart",
-        str(output_mp4),
-    ]
-
-
-def build_slate_card_cmd(
-    output_mp4: str | Path,
-    label: str,
-    duration: float = 3.0,
-    width: int = 1080,
-    height: int = 1920,
-    fps: int = 30,
-    font_path: str | None = None,
-) -> list[str]:
-    """Step (e): Build local FFmpeg clean slate card fallback MP4."""
-    dur = max(0.5, float(duration))
-    clean_label = (label.strip()[:48] or "EDUCATIONAL CONTEXT").upper()
-    filters = [
-        f"drawbox=x=iw*0.08:y=ih*0.38:w=iw*0.84:h=ih*0.24:color=0x1e293b@0.92:t=fill",
-        f"drawbox=x=iw*0.08:y=ih*0.38:w=iw*0.84:h=6:color=0x38bdf8@0.95:t=fill",
-    ]
-    if font_path:
-        font_esc = _escape_drawtext(font_path)
-        text_esc = _escape_drawtext(clean_label)
-        filters.append(
-            f"drawtext=fontfile='{font_esc}':text='{text_esc}':"
-            f"fontcolor=white:fontsize=44:x=(w-text_w)/2:y=(h-text_h)/2"
-        )
-    return [
-        "ffmpeg",
-        "-y",
-        "-hide_banner",
-        "-f",
-        "lavfi",
-        "-i",
-        f"color=c=0x0f172a:s={width}x{height}:d={dur:.3f}:r={fps}",
-        "-vf",
-        ",".join(filters),
-        "-an",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-crf",
-        "23",
         "-pix_fmt",
         "yuv420p",
         "-movflags",
@@ -426,16 +372,20 @@ def resolve_cue(
     prefer_vertical: bool = True,
     width: int = 1080,
     height: int = 1920,
-    font_path: str | None = None,
+    font_path: str | None = None,  # kept for signature backwards compatibility
     env: dict[str, str] | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Resolve a single broll_cue through the strict zero-cost fallback chain (a)->(e)."""
+    """Resolve a single broll_cue through zero-cost sources; skip cleanly instead of blue slate cards."""
+    del font_path  # No text slate cards rendered anymore
     environ = os.environ if env is None else env
     start = max(0.0, float(cue.get("start", 0.0)))
     duration = max(0.5, float(cue.get("duration", 3.0)))
     query = str(cue.get("query") or cue.get("note") or "market context").strip()
-    prompt = str(cue.get("prompt") or f"Minimal editorial visual of {query}, dark clean background").strip()
+    layout = str(cue.get("layout") or "fullscreen").strip().lower()
+    if layout not in {"split_top", "pip", "fullscreen"}:
+        layout = "fullscreen"
+    prompt = str(cue.get("prompt") or f"Minimal editorial dark-mode visual of {query}, clean composition").strip()
     wdir = Path(work_dir)
     wdir.mkdir(parents=True, exist_ok=True)
     blocked: list[dict[str, str]] = []
@@ -444,13 +394,14 @@ def resolve_cue(
         "index": index,
         "start": start,
         "duration": duration,
+        "layout": layout,
         "query": query,
-        "source_type": "none",
+        "source_type": "skipped",
         "path": "",
-        "license": "",
+        "license": "Skipped — no B-roll source or API key configured (speaker preserved)",
         "attribution": "",
         "url": "",
-        "status": "planned" if dry_run else "blocked",
+        "status": "skipped",
         "blocked": blocked,
     }
 
@@ -491,13 +442,21 @@ def resolve_cue(
 
     if dry_run:
         if pixabay_key:
-            base_entry.update({"source_type": "pixabay_planned", "license": "Pixabay Content License"})
+            base_entry.update({"source_type": "pixabay_planned", "license": "Pixabay Content License", "status": "planned"})
         elif coverr_key:
-            base_entry.update({"source_type": "coverr_planned", "license": "Coverr Free License"})
+            base_entry.update({"source_type": "coverr_planned", "license": "Coverr Free License", "status": "planned"})
         elif cf_account and cf_token:
-            base_entry.update({"source_type": "cloudflare_flux_planned", "license": "Cloudflare Workers AI FLUX"})
+            base_entry.update(
+                {"source_type": "cloudflare_flux_planned", "license": "Cloudflare Workers AI FLUX", "status": "planned"}
+            )
         else:
-            base_entry.update({"source_type": "slate_card_planned", "license": "Local FFmpeg slate card"})
+            base_entry.update(
+                {
+                    "source_type": "skipped",
+                    "license": "Skipped — no stock/AI API key configured (no full-screen slate card)",
+                    "status": "skipped",
+                }
+            )
         return base_entry
 
     # (b) Pixabay free API
@@ -544,24 +503,7 @@ def resolve_cue(
         except (urllib.error.URLError, OSError, ValueError, KeyError, TimeoutError) as exc:
             blocked.append({"stage": f"broll:{index}", "reason": "Cloudflare FLUX failed", "detail": str(exc)[:200]})
 
-    # (e) Local FFmpeg clean slate card fallback
-    slate_out = wdir / f"cue_{index:02d}_slate.mp4"
-    ok, err = _run_ffmpeg_cmd(
-        build_slate_card_cmd(slate_out, label=query, duration=duration, width=width, height=height, font_path=font_path)
-    )
-    if ok:
-        base_entry.update(
-            {
-                "source_type": "slate_card",
-                "path": str(slate_out),
-                "license": "Local FFmpeg generated slate card (fallback)",
-                "attribution": "Self-generated fallback card",
-                "status": "resolved",
-            }
-        )
-        return base_entry
-
-    blocked.append({"stage": f"broll:{index}", "reason": "Slate card fallback failed", "detail": err})
+    # (e) Clean skip — never cover speaker with ugly full-screen blue slate card
     return base_entry
 
 

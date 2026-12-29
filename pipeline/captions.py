@@ -1,23 +1,46 @@
-"""Auto-captions engine (faster-whisper CPU int8 + mobile-safe 9:16 ASS & SRT)."""
+"""Auto-captions engine (faster-whisper small CPU int8 + Tamil/English/Tanglish mobile-safe ASS & SRT)."""
 
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
 
 DEFAULT_GLOSSARY_PATH = "config/trading_glossary.txt"
-DEFAULT_MODEL_SIZE = "base"
+DEFAULT_MODEL_SIZE = "small"
+
+CAPTION_LANGUAGES = ("tanglish", "english", "tamil")
+DEFAULT_CAPTION_LANGUAGE = "tanglish"
+
+FONT_LATIN = "DejaVu Sans"
+FONT_TAMIL = "Noto Sans Tamil"
+
+VOICE_DENOISE_FILTER = "highpass=f=85,lowpass=f=12000,afftdn=nf=-25"
 
 # Strict mobile-safe 9:16 margins (pixels on 1080x1920 canvas)
-SAFE_MARGIN_BOTTOM_MIN = 280
+SAFE_MARGIN_BOTTOM_MIN = 300
 SAFE_MARGIN_TOP_MIN = 180
 SAFE_MARGIN_SIDE_MIN = 70
 
 DEFAULT_MARGIN_BOTTOM = 320
 DEFAULT_MARGIN_TOP = 190
 DEFAULT_MARGIN_SIDE = 75
+
+
+def normalize_caption_language(caption_language: str | None) -> str:
+    """Validate and normalize caption language to tanglish, english, or tamil."""
+    lang = (caption_language or DEFAULT_CAPTION_LANGUAGE).strip().lower()
+    if lang not in CAPTION_LANGUAGES:
+        raise ValueError(f"Unsupported caption_language '{lang}'. Expected one of {list(CAPTION_LANGUAGES)}")
+    return lang
+
+
+def get_font_for_language(caption_language: str | None = DEFAULT_CAPTION_LANGUAGE) -> str:
+    """Return the appropriate installed font family for the requested caption language."""
+    lang = normalize_caption_language(caption_language)
+    return FONT_TAMIL if lang == "tamil" else FONT_LATIN
 
 
 def load_glossary_terms(glossary_path: str | Path = DEFAULT_GLOSSARY_PATH) -> list[str]:
@@ -35,11 +58,11 @@ def load_glossary_terms(glossary_path: str | Path = DEFAULT_GLOSSARY_PATH) -> li
 
 
 def load_glossary_prompt(glossary_path: str | Path = DEFAULT_GLOSSARY_PATH) -> str:
-    """Build Whisper initial_prompt string from the trading glossary file."""
+    """Build Whisper initial_prompt string from the trading + Tanglish glossary file."""
     terms = load_glossary_terms(glossary_path)
     if not terms:
         return ""
-    return "Educational trading commentary terms: " + ", ".join(terms) + "."
+    return "Educational Tamil-English Tanglish trading commentary terms: " + ", ".join(terms) + "."
 
 
 def format_srt_timestamp(seconds: float) -> str:
@@ -77,7 +100,7 @@ def enforce_safe_margins(
     margin_top: int = DEFAULT_MARGIN_TOP,
     margin_bottom: int = DEFAULT_MARGIN_BOTTOM,
 ) -> dict[str, int]:
-    """Clamp caption margins to satisfy strict 9:16 mobile safe zones."""
+    """Clamp caption margins to satisfy strict 9:16 mobile safe zones (bottom>=300, top>=180, sides>=70)."""
     return {
         "left": max(SAFE_MARGIN_SIDE_MIN, int(margin_left)),
         "right": max(SAFE_MARGIN_SIDE_MIN, int(margin_right)),
@@ -157,6 +180,28 @@ def group_segments_into_phrases(
     return phrases
 
 
+def cleaned_captions_to_phrases(
+    cleaned_captions: list[dict[str, Any]],
+    max_words: int = 4,
+    max_chars: int = 32,
+) -> list[dict[str, Any]]:
+    """Convert AI Director cleaned_captions list into word-timed mobile phrases."""
+    segments: list[dict[str, Any]] = []
+    for item in cleaned_captions or []:
+        if not isinstance(item, dict):
+            continue
+        text = str(item.get("text") or "").strip()
+        if not text:
+            continue
+        start = max(0.0, float(item.get("start", 0.0)))
+        end = max(start + 0.08, float(item.get("end", start + 0.8)))
+        seg: dict[str, Any] = {"start": start, "end": end, "text": text}
+        if isinstance(item.get("words"), list) and item["words"]:
+            seg["words"] = item["words"]
+        segments.append(seg)
+    return group_segments_into_phrases(segments, max_words=max_words, max_chars=max_chars, max_pause=0.8)
+
+
 def phrases_to_srt(phrases: list[dict[str, Any]]) -> str:
     """Render phrase list as standard SRT subtitle text."""
     blocks: list[str] = []
@@ -174,7 +219,7 @@ def phrases_to_ass(
     phrases: list[dict[str, Any]],
     play_res_x: int = 1080,
     play_res_y: int = 1920,
-    font_name: str = "DejaVu Sans",
+    font_name: str | None = None,
     font_size: int = 60,
     margin_left: int = DEFAULT_MARGIN_SIDE,
     margin_right: int = DEFAULT_MARGIN_SIDE,
@@ -182,16 +227,23 @@ def phrases_to_ass(
     margin_bottom: int = DEFAULT_MARGIN_BOTTOM,
     primary_color: str = "&H00FFFFFF&",
     active_color: str = "&H0000E5FF&",
-    box_color: str = "&HB0101010&",
+    outline_color: str = "&H00101010&",
+    box_color: str = "&H80000000&",
     uppercase: bool = False,
+    caption_language: str = DEFAULT_CAPTION_LANGUAGE,
 ) -> str:
-    """Render mobile-safe, high-contrast 9:16 ASS subtitles with active-phrase emphasis."""
+    """Render kinetic word-by-word pop-in 9:16 ASS subtitles inside strict mobile safe zones."""
+    lang = normalize_caption_language(caption_language)
+    resolved_font = (font_name or "").strip() or get_font_for_language(lang)
+    apply_upper = bool(uppercase) and lang != "tamil"
+
     margins = enforce_safe_margins(
         margin_left=margin_left,
         margin_right=margin_right,
         margin_top=margin_top,
         margin_bottom=margin_bottom,
     )
+    # BorderStyle=1 gives a bold dark outline + subtle drop shadow for clean mobile readability.
     header = [
         "[Script Info]",
         "ScriptType: v4.00+",
@@ -199,14 +251,15 @@ def phrases_to_ass(
         f"PlayResY: {play_res_y}",
         "WrapStyle: 2",
         "ScaledBorderAndShadow: yes",
+        f"; CaptionLanguage: {lang} | Font: {resolved_font}",
         f"; SafeZone Top>={margins['top']} Bottom>={margins['bottom']} Left>={margins['left']} Right>={margins['right']}",
         "",
         "[V4+ Styles]",
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
         "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
         "Alignment, MarginL, MarginR, MarginV, Encoding",
-        f"Style: MobileSafe,{font_name},{font_size},{primary_color},{active_color},{box_color},{box_color},"
-        f"-1,0,0,0,100,100,1,0,3,8,0,2,{margins['left']},{margins['right']},{margins['bottom']},1",
+        f"Style: MobileSafe,{resolved_font},{font_size},{primary_color},{active_color},{outline_color},{box_color},"
+        f"-1,0,0,0,100,100,1,0,1,6,2,2,{margins['left']},{margins['right']},{margins['bottom']},1",
         "",
         "[Events]",
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
@@ -229,12 +282,13 @@ def phrases_to_ass(
                 rendered_tokens: list[str] = []
                 for w_idx, w in enumerate(words):
                     raw_tok = str(w["word"]).strip()
-                    if uppercase:
+                    if apply_upper:
                         raw_tok = raw_tok.upper()
                     token = escape_ass_text(raw_tok)
                     if w_idx == idx:
+                        # Reset via {\r} so \t(\fscx112\fscy112) pop-in applies strictly to the active word.
                         rendered_tokens.append(
-                            f"{{\\c{active_color}\\fscx108\\fscy108}}{token}{{\\c{primary_color}\\fscx100\\fscy100}}"
+                            f"{{\\c{active_color}\\fscx100\\fscy100\\t(\\fscx112\\fscy112)}}{token}{{\\r}}"
                         )
                     else:
                         rendered_tokens.append(token)
@@ -245,14 +299,14 @@ def phrases_to_ass(
                 )
         else:
             base_raw = str(phrase.get("text", "")).strip()
-            if uppercase:
+            if apply_upper:
                 base_raw = base_raw.upper()
             raw_text = escape_ass_text(base_raw)
             if not raw_text:
                 continue
             events.append(
                 f"Dialogue: 0,{format_ass_timestamp(p_start)},{format_ass_timestamp(p_end)},"
-                f"MobileSafe,,0,0,0,,{{\\c{active_color}}}{raw_text}"
+                f"MobileSafe,,0,0,0,,{{\\c{active_color}\\t(\\fscx112\\fscy112)}}{raw_text}{{\\r}}"
             )
 
     return "\n".join(header + events) + "\n"
@@ -264,9 +318,11 @@ def save_captions_files(
     stem: str,
     play_res_x: int = 1080,
     play_res_y: int = 1920,
+    font_name: str | None = None,
     font_size: int = 60,
     active_color: str = "&H0000E5FF&",
     uppercase: bool = False,
+    caption_language: str = DEFAULT_CAPTION_LANGUAGE,
 ) -> tuple[Path, Path]:
     """Save .srt and .ass caption files into out_dir and return (srt_path, ass_path)."""
     target_dir = Path(out_dir)
@@ -280,16 +336,74 @@ def save_captions_files(
             phrases,
             play_res_x=play_res_x,
             play_res_y=play_res_y,
+            font_name=font_name,
             font_size=font_size,
             active_color=active_color,
             uppercase=uppercase,
+            caption_language=caption_language,
         ),
         encoding="utf-8",
     )
     return srt_path, ass_path
 
 
-def extract_trimmed_audio_wav(media_path: str | Path, wav_path: str | Path) -> dict[str, Any]:
+def count_ass_dialogue_lines(ass_path: str | Path | None) -> int:
+    """Count Dialogue events written into an .ass subtitle file."""
+    if not ass_path:
+        return 0
+    path = Path(ass_path)
+    if not path.is_file():
+        return 0
+    try:
+        return sum(
+            1 for line in path.read_text(encoding="utf-8").splitlines() if line.startswith("Dialogue:")
+        )
+    except OSError:
+        return 0
+
+
+def save_words_json(words_payload: dict[str, Any], out_path: str | Path) -> Path:
+    """Persist word-level Whisper transcript JSON (out/<episode_id>/<episode_id>_words.json)."""
+    target = Path(out_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(words_payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return target
+
+
+def build_extract_audio_cmd(
+    media_path: str | Path,
+    wav_path: str | Path,
+    denoise: bool = True,
+    ffmpeg_bin: str = "ffmpeg",
+) -> list[str]:
+    """Build FFmpeg command extracting 16kHz mono PCM WAV (optionally noise-reduced for Whisper)."""
+    cmd = [
+        ffmpeg_bin,
+        "-y",
+        "-hide_banner",
+        "-i",
+        str(media_path),
+        "-vn",
+    ]
+    if denoise:
+        cmd.extend(["-af", VOICE_DENOISE_FILTER])
+    cmd.extend([
+        "-ar",
+        "16000",
+        "-ac",
+        "1",
+        "-c:a",
+        "pcm_s16le",
+        str(wav_path),
+    ])
+    return cmd
+
+
+def extract_trimmed_audio_wav(
+    media_path: str | Path,
+    wav_path: str | Path,
+    denoise: bool = True,
+) -> dict[str, Any]:
     """Extract 16kHz mono PCM WAV from a trimmed/concatenated video for Whisper."""
     ffmpeg_bin = shutil.which("ffmpeg")
     if not ffmpeg_bin:
@@ -307,21 +421,7 @@ def extract_trimmed_audio_wav(media_path: str | Path, wav_path: str | Path) -> d
 
     out_wav = Path(wav_path)
     out_wav.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [
-        ffmpeg_bin,
-        "-y",
-        "-hide_banner",
-        "-i",
-        str(media_path),
-        "-vn",
-        "-ar",
-        "16000",
-        "-ac",
-        "1",
-        "-c:a",
-        "pcm_s16le",
-        str(out_wav),
-    ]
+    cmd = build_extract_audio_cmd(media_path, out_wav, denoise=denoise, ffmpeg_bin=ffmpeg_bin)
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
     except Exception as exc:
@@ -354,8 +454,13 @@ def generate_captions(
     font_size: int = 60,
     active_color: str = "&H0000E5FF&",
     uppercase: bool = False,
+    caption_language: str = DEFAULT_CAPTION_LANGUAGE,
+    episode_id: str | None = None,
+    denoise_audio: bool = False,
 ) -> dict[str, Any]:
-    """Run faster-whisper (CPU int8) on already silence-cut media and write SRT + ASS files."""
+    """Run faster-whisper (small, CPU int8, auto-detect) on noise-reduced trimmed media."""
+    lang = normalize_caption_language(caption_language)
+    font_name = get_font_for_language(lang)
     try:
         from faster_whisper import WhisperModel  # type: ignore[import-not-found]
     except ImportError:
@@ -363,7 +468,15 @@ def generate_captions(
             "ok": False,
             "srt_path": None,
             "ass_path": None,
+            "words_path": None,
+            "words_data": None,
             "phrases": [],
+            "detected_language": "unknown",
+            "language_probability": 0.0,
+            "caption_language": lang,
+            "font_name": font_name,
+            "caption_line_count": 0,
+            "dialogue_count": 0,
             "warnings": [],
             "blocked": [
                 {
@@ -375,13 +488,21 @@ def generate_captions(
         }
 
     wav_path = Path(tmp_dir) / f"{stem}_trimmed.wav"
-    ext_res = extract_trimmed_audio_wav(trimmed_media_path, wav_path)
+    ext_res = extract_trimmed_audio_wav(trimmed_media_path, wav_path, denoise=denoise_audio)
     if not ext_res["ok"]:
         return {
             "ok": False,
             "srt_path": None,
             "ass_path": None,
+            "words_path": None,
+            "words_data": None,
             "phrases": [],
+            "detected_language": "unknown",
+            "language_probability": 0.0,
+            "caption_language": lang,
+            "font_name": font_name,
+            "caption_line_count": 0,
+            "dialogue_count": 0,
             "warnings": [],
             "blocked": ext_res["blocked"],
         }
@@ -389,29 +510,34 @@ def generate_captions(
     initial_prompt = load_glossary_prompt(glossary_path) if use_glossary else ""
     try:
         model = WhisperModel(model_size, device="cpu", compute_type="int8")
-        raw_segments, _info = model.transcribe(
+        raw_segments, info = model.transcribe(
             str(wav_path),
+            language=None,  # Auto-detect Tamil / English / Tanglish
             beam_size=5,
             vad_filter=True,
             word_timestamps=True,
             initial_prompt=initial_prompt or None,
         )
+        detected_language = str(getattr(info, "language", None) or "unknown")
+        language_probability = round(float(getattr(info, "language_probability", 0.0) or 0.0), 4)
         segments: list[dict[str, Any]] = []
+        flat_words: list[dict[str, Any]] = []
         for seg in raw_segments:
             words_list = []
             for w in (getattr(seg, "words", None) or []):
-                words_list.append(
-                    {
-                        "word": getattr(w, "word", ""),
-                        "start": float(getattr(w, "start", seg.start)),
-                        "end": float(getattr(w, "end", seg.end)),
-                    }
-                )
+                w_item = {
+                    "word": str(getattr(w, "word", "")).strip(),
+                    "start": round(float(getattr(w, "start", seg.start)), 3),
+                    "end": round(float(getattr(w, "end", seg.end)), 3),
+                }
+                if w_item["word"]:
+                    words_list.append(w_item)
+                    flat_words.append(w_item)
             segments.append(
                 {
-                    "start": float(seg.start),
-                    "end": float(seg.end),
-                    "text": getattr(seg, "text", ""),
+                    "start": round(float(seg.start), 3),
+                    "end": round(float(seg.end), 3),
+                    "text": str(getattr(seg, "text", "")).strip(),
                     "words": words_list,
                 }
             )
@@ -420,7 +546,15 @@ def generate_captions(
             "ok": False,
             "srt_path": None,
             "ass_path": None,
+            "words_path": None,
+            "words_data": None,
             "phrases": [],
+            "detected_language": "unknown",
+            "language_probability": 0.0,
+            "caption_language": lang,
+            "font_name": font_name,
+            "caption_line_count": 0,
+            "dialogue_count": 0,
             "warnings": [],
             "blocked": [
                 {"stage": "captions", "reason": "faster-whisper transcription failed", "detail": str(exc)[:300]}
@@ -432,10 +566,27 @@ def generate_captions(
         phrases,
         out_dir=out_dir,
         stem=stem,
+        font_name=font_name,
         font_size=font_size,
         active_color=active_color,
         uppercase=uppercase,
+        caption_language=lang,
     )
+    words_file_stem = episode_id.strip() if episode_id else stem
+    words_payload = {
+        "episode_id": words_file_stem,
+        "stem": stem,
+        "model_size": model_size,
+        "detected_language": detected_language,
+        "language_probability": language_probability,
+        "caption_language": lang,
+        "font_name": font_name,
+        "segments": segments,
+        "words": flat_words,
+        "phrases": phrases,
+    }
+    words_path = save_words_json(words_payload, Path(out_dir) / f"{words_file_stem}_words.json")
+    dialogue_count = count_ass_dialogue_lines(ass_path)
     warnings: list[str] = []
     if not phrases:
         warnings.append(f"No speech detected for {stem}; generated empty SRT/ASS captions.")
@@ -444,7 +595,15 @@ def generate_captions(
         "ok": True,
         "srt_path": str(srt_path),
         "ass_path": str(ass_path),
+        "words_path": str(words_path),
+        "words_data": words_payload,
         "phrases": phrases,
+        "detected_language": detected_language,
+        "language_probability": language_probability,
+        "caption_language": lang,
+        "font_name": font_name,
+        "caption_line_count": len(phrases),
+        "dialogue_count": dialogue_count,
         "warnings": warnings,
         "blocked": [],
     }

@@ -1,12 +1,58 @@
 # Domain terminology passed as initial prompt to faster-whisper
-# Strictly educational trading commentary terms (no P&L/win-rate claims)
+# Strictly educational trading commentary & Tanglish/Tamil-English terms (no P&L/win-rate claims)
+# ICT / SMC & core trading concepts
 XAUUSD
 ICT
 SMC
 FVG
 Order Block
 Liquidity Sweep
+BOS
+CHoCH
+MSS
+Inducement
+Displacement
+Killzone
+London Session
+New York Session
+Asian Range
+Premium
+Discount
+Swing High
+Swing Low
+Support
+Resistance
+Breakout
+Retest
 SL
 TP
 R:R
 Breakeven
+Stop Loss
+Take Profit
+Risk Management
+Lot Size
+Entry Confirmation
+Higher Timeframe
+
+# Common Tanglish / Tamil-English code-switching phrases
+Market open aagumbothu
+liquidity sweep paarunga
+order block react aaguthu
+FVG fill aagum
+market structure break
+displacement candle
+stop loss set pannunga
+risk management romba mukkiyam
+entry confirmation wait pannunga
+patience irukkanum
+setup clean ah irukku
+higher timeframe trend paarunga
+fake breakout
+chart analysis
+discipline oda trade pannunga
+emotional ah irukka koodathu
+candle close paarunga
+zone wait pannunga
+bias clear ah irukku
+retest aagumbothu

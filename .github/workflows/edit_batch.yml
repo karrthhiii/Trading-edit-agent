@@ -34,6 +34,25 @@ on:
           - emotional
           - update
           - conversation
+      formats:
+        description: "Output formats (reel_9x16 default for 3x faster runs)"
+        required: false
+        default: "reel_9x16"
+        type: choice
+        options:
+          - reel_9x16
+          - yt_short
+          - yt_talk
+          - all
+      caption_language:
+        description: "Caption output language (tanglish / english / tamil)"
+        required: false
+        default: "tanglish"
+        type: choice
+        options:
+          - tanglish
+          - english
+          - tamil
 
 jobs:
   edit-batch:
@@ -49,29 +68,47 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Cache pip packages
+      - name: Cache Python virtualenv (.venv)
+        id: cache-venv
         uses: actions/cache@v4
         with:
-          path: ~/.cache/pip
-          key: pip-${{ runner.os }}-py312-v1-${{ hashFiles('.github/workflows/edit_batch.yml') }}
+          path: .venv
+          key: venv-${{ runner.os }}-py312-${{ hashFiles('requirements.txt') }}
           restore-keys: |
-            pip-${{ runner.os }}-py312-
+            venv-${{ runner.os }}-py312-
 
-      - name: Cache HuggingFace / Whisper models
+      - name: Cache HuggingFace / Whisper small models
         uses: actions/cache@v4
         with:
           path: ~/.cache/huggingface
-          key: hf-whisper-base-${{ runner.os }}-v1
+          key: hf-whisper-small-${{ runner.os }}-v1
           restore-keys: |
             hf-whisper-
 
-      - name: Install system dependencies (ffmpeg + fonts)
+      - name: Build or activate cached Python .venv
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg fonts-dejavu-core
+          if [ ! -x .venv/bin/python ]; then
+            python3 -m venv .venv
+            .venv/bin/pip install --upgrade pip -q
+            .venv/bin/pip install -r requirements.txt
+          else
+            echo "Restored cached .venv; skipping pip install."
+          fi
+          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
 
-      - name: Install Python dependencies (gdown + faster-whisper)
-        run: pip install gdown faster-whisper
+      - name: Install system dependencies (ffmpeg + DejaVu + Noto Sans Tamil)
+        run: |
+          NEED_APT=0
+          command -v ffmpeg >/dev/null 2>&1 || NEED_APT=1
+          find /usr/share/fonts -name "DejaVuSans.ttf" 2>/dev/null | grep -q . || NEED_APT=1
+          find /usr/share/fonts -name "NotoSansTamil*.ttf" 2>/dev/null | grep -q . || NEED_APT=1
+          if [ "$NEED_APT" = "1" ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq ffmpeg fonts-dejavu-core fonts-noto-core
+            fc-cache -f >/dev/null 2>&1 || true
+          else
+            echo "System deps (ffmpeg, DejaVuSans.ttf, NotoSansTamil) already installed; skipping apt-get."
+          fi
 
       - name: Run unit tests
         run: python3 -m unittest discover -s tests -v
@@ -87,6 +124,7 @@ jobs:
             -f lavfi -i "sine=frequency=660:duration=1" \
             -filter_complex "[1:a][2:a][3:a]concat=n=3:v=0:a=1[aout]" \
             -map 0:v:0 -map "[aout]" \
+            -fps_mode cfr -r 30 \
             -c:v libx264 -preset veryfast -crf 23 -pix_fmt yuv420p \
             -c:a aac -b:a 128k \
             -shortest tmp/smoke_raw.mp4
@@ -99,15 +137,27 @@ jobs:
           DRY_RUN: ${{ inputs.dry_run }}
           SMOKE_TEST: ${{ inputs.smoke_test }}
           STYLE: ${{ inputs.style }}
-          PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
-          COVERR_API_KEY: ${{ secrets.COVERR_API_KEY }}
+          FORMATS: ${{ inputs.formats }}
+          CAPTION_LANGUAGE: ${{ inputs.caption_language }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ secrets.GEMINI_MODEL }}
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
+          COVERR_API_KEY: ${{ secrets.COVERR_API_KEY }}
         run: |
+          STYLE_ARG="${STYLE:-lesson}"
+          FORMATS_ARG="${FORMATS:-reel_9x16}"
+          LANG_ARG="${CAPTION_LANGUAGE:-tanglish}"
           if [ "$SMOKE_TEST" = "true" ]; then
-            python3 run_batch.py --spec "$SPEC_PATH" --local-path tmp/smoke_raw.mp4 --style "${STYLE:-lesson}"
+            python3 run_batch.py \
+              --spec "$SPEC_PATH" \
+              --local-path tmp/smoke_raw.mp4 \
+              --style "$STYLE_ARG" \
+              --formats "$FORMATS_ARG" \
+              --caption-language "$LANG_ARG"
           else
-            ARGS=(--spec "$SPEC_PATH" --style "${STYLE:-lesson}")
+            ARGS=(--spec "$SPEC_PATH" --style "$STYLE_ARG" --formats "$FORMATS_ARG" --caption-language "$LANG_ARG")
             if [ -n "$VIDEO_URL" ]; then
               ARGS+=(--video-url "$VIDEO_URL")
             fi
