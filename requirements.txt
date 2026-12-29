@@ -1,2 +1,4 @@
 gdown
 faster-whisper
+numpy
+av>=11,<19

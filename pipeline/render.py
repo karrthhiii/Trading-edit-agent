@@ -427,6 +427,29 @@ def _build_overlay_placement(
     return prep, pos_expr
 
 
+def build_hook_badge_filter(
+    hook_text: str | None,
+    format_name: str,
+    font_path: str | None,
+    duration: float = 2.5,
+) -> str:
+    """Build a compact 2.5s top hook pill drawtext filter safely below the disclaimer bar."""
+    clean = (hook_text or "").strip()[:42]
+    if not clean or not font_path:
+        return ""
+    is_vertical = format_name in {"reel_9x16", "yt_short"}
+    y_pos = 205 if is_vertical else 48
+    font_size = 30 if is_vertical else 26
+    escaped = escape_drawtext(clean.upper())
+    font_esc = escape_drawtext(font_path)
+    return (
+        f"drawtext=fontfile='{font_esc}':text='{escaped}':"
+        f"fontcolor=0xF5B700:fontsize={font_size}:"
+        f"box=1:boxcolor=0x0f172a@0.90:boxborderw=12:"
+        f"x=(w-text_w)/2:y={y_pos}:enable='between(t,0.000,{duration:.3f})'"
+    )
+
+
 def build_post_overlay_cmd(
     base_video_path: str | Path,
     output_path: str | Path,
@@ -440,8 +463,10 @@ def build_post_overlay_cmd(
     fonts_dir: str | None = None,
     has_audio: bool = True,
     fps: int = TARGET_FPS,
+    duration_seconds: float = 0.0,
+    hook_text: str = "",
 ) -> list[str]:
-    """Build FFmpeg 30fps CFR post-concat pass executing zooms, stacked visuals, callouts, and ASS burn-in."""
+    """Build FFmpeg 30fps CFR post-concat pass executing zooms, stacked visuals, hook pill, progress bar, callouts, and ASS burn-in."""
     if format_name not in FORMAT_DIMENSIONS:
         raise ValueError(f"Unsupported format '{format_name}'. Expected one of {sorted(FORMAT_DIMENSIONS)}")
 
@@ -450,15 +475,19 @@ def build_post_overlay_cmd(
     burn_ass = bool(ass_path) and format_name in CAPTION_BURN_FORMATS
     zoom_filter = build_zoom_filter(zooms, width=width, height=height, fps=fps)
     callout_filters = build_callout_filters(callouts, format_name=format_name, font_path=font_path)
+    hook_filter = build_hook_badge_filter(hook_text, format_name=format_name, font_path=font_path)
+    use_progress_bar = float(duration_seconds or 0.0) > 0.2
 
     cmd = ["ffmpeg", "-y", "-hide_banner", "-i", str(base_video_path)]
     for ov in overlays:
         cmd.extend(["-i", str(ov["path"])])
 
-    if not overlays:
+    if not overlays and not use_progress_bar:
         simple_filters: list[str] = ["setpts=PTS-STARTPTS"]
         if zoom_filter:
             simple_filters.append(zoom_filter)
+        if hook_filter:
+            simple_filters.append(hook_filter)
         simple_filters.extend(callout_filters)
         if disclaimer and disclaimer.strip() and font_path:
             simple_filters.append(_disclaimer_drawtext(format_name, disclaimer, font_path))
@@ -487,7 +516,23 @@ def build_post_overlay_cmd(
             chain_parts.append(f"[{cur_label}][br{idx}]{pos_expr}[{out_label}]")
             cur_label = out_label
 
+        if use_progress_bar:
+            dur = float(duration_seconds)
+            # Track + animated 4px #F5B700 bar sliding via overlay x (per-frame safe in all FFmpeg versions)
+            chain_parts.append(
+                f"[{cur_label}]drawbox=x=0:y=ih-20:w=iw:h=4:color=0xffffff@0.18:t=fill[ptrack]"
+            )
+            chain_parts.append(
+                f"color=c=0xF5B700@0.92:s={width}x4:d={dur:.3f}:r={fps}[pbar]"
+            )
+            chain_parts.append(
+                f"[ptrack][pbar]overlay=x='-w+w*min(t/{dur:.3f},1)':y=H-20:eof_action=pass[vpbar]"
+            )
+            cur_label = "vpbar"
+
         tail_filters: list[str] = []
+        if hook_filter:
+            tail_filters.append(hook_filter)
         tail_filters.extend(callout_filters)
         if disclaimer and disclaimer.strip() and font_path:
             tail_filters.append(_disclaimer_drawtext(format_name, disclaimer, font_path))
@@ -539,8 +584,10 @@ def apply_post_overlays(
     fonts_dir: str | None = None,
     has_audio: bool = True,
     fps: int = TARGET_FPS,
+    duration_seconds: float = 0.0,
+    hook_text: str = "",
 ) -> dict[str, Any]:
-    """Run FFmpeg post-concat pass to apply zooms, stacked visuals, callouts, and burn .ass captions."""
+    """Run FFmpeg post-concat pass to apply zooms, stacked visuals, hook pill, progress bar, callouts, and burn .ass captions."""
     ffmpeg_bin = shutil.which("ffmpeg")
     if not ffmpeg_bin:
         return {
@@ -577,6 +624,8 @@ def apply_post_overlays(
         fonts_dir=resolved_fonts_dir,
         has_audio=has_audio,
         fps=fps,
+        duration_seconds=duration_seconds,
+        hook_text=hook_text,
     )
     cmd[0] = ffmpeg_bin
     try:

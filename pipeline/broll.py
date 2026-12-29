@@ -486,6 +486,20 @@ def resolve_cue(
         try:
             still_path = fetch_cloudflare_flux_still(prompt, cf_account, cf_token, cache_dir=cache_dir)
             if still_path is not None:
+                from . import visual_generator
+
+                bright_ok, bstats = visual_generator.check_image_brightness(still_path)
+                if not bright_ok:
+                    still_path.unlink(missing_ok=True)
+                    base_entry.update(
+                        {
+                            "source_type": "rejected_near_black",
+                            "status": "skipped",
+                            "license": f"Skipped — {bstats['reason']} (speaker preserved)",
+                            "attribution": f"Rejected still: {prompt[:60]}",
+                        }
+                    )
+                    return base_entry
                 clip_out = wdir / f"cue_{index:02d}_flux_kb.mp4"
                 ok, err = _run_ffmpeg_cmd(build_ken_burns_cmd(still_path, clip_out, duration, width, height))
                 if ok:

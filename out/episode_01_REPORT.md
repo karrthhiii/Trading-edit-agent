@@ -1,7 +1,7 @@
 # Episode Report: `episode_01`
 
 - **Title:** Reading Market Structure Before the Open (Educational Breakdown)
-- **Style Preset:** `motivational`
+- **Style Preset:** `lesson`
 - **Preset Mode:** `trading`
 - **Target Formats:** `reel_9x16`
 - **Caption Language:** `tanglish` (font: `DejaVu Sans`)
@@ -9,13 +9,16 @@
 - **Caption Line Count:** `0` phrases / `0` ASS dialogue events
 - **Run Mode:** dry-run
 - **Status:** `DRY_RUN`
-- **Timestamp:** 2026-12-29 15:25:21 UTC
+- **Timestamp:** 2026-12-29 16:12:57 UTC
 - **Source:** `inbox/episode_01_raw.mp4`
-- **SFX Mixing:** Skipped — no whoosh/pop/riser MP3/WAV found in `assets/sfx/`
-- **Background Music:** Skipped — no MP3/WAV found in `assets/music/motivational/`
+- **SFX Mixing:** Available: pop, riser, whoosh (-14dB via adelay)
+- **Background Music:** Skipped — no MP3/WAV found in `assets/music/lesson/`
 
 ## Media Probe
 - Not probed (dry-run or source unavailable).
+
+## Silence Cutting
+- Not run (dry-run or no audio).
 
 ## AI Director Plan
 - **Planner:** `local_fallback` (`deterministic-local`)

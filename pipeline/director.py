@@ -1,4 +1,4 @@
-"""Bilingual Tamil/English/Tanglish AI Director Brain (Gemini REST via stdlib + local fallback).
+"""Bilingual Tamil/English/Tanglish AI Director Brain (Gemini REST via stdlib + ListModels fallback).
 
 Reads `*_words.json`, active style preset, and `caption_language`, and produces a
 Remotion-ready `out/<episode_id>/<episode_id>_edit_plan.json`.
@@ -25,6 +25,25 @@ VALID_SFX_TYPES = ("whoosh", "pop", "riser")
 ZOOM_SCALE_MIN = 1.08
 ZOOM_SCALE_MAX = 1.15
 VIRAL_CLIP_THRESHOLD_SECONDS = 90.0
+HOOK_CLEAR_SECONDS = 3.0
+
+_EXCLUDED_MODEL_TOKENS = (
+    "preview",
+    "embedding",
+    "embed",
+    "tts",
+    "image",
+    "thinking",
+    "exp",
+    "aqa",
+    "audio",
+    "live",
+    "vision",
+    "tuning",
+    "robotics",
+    "computer-use",
+)
+_MODEL_VERSION_RE = re.compile(r"gemini-(\d+)(?:\.(\d+))?(?:\.(\d+))?", re.IGNORECASE)
 
 SYSTEM_PROMPT = """You are an expert bilingual video editor and AI Director for an educational trading & mindset creator.
 IMPORTANT LANGUAGE CONTEXT:
@@ -39,6 +58,7 @@ STRICT COMPLIANCE:
 OUTPUT FORMAT:
 Return STRICT, VALID JSON ONLY (no markdown fences, no commentary) matching this exact schema:
 {
+  "hook_text": "punchy 3-6 word opening hook",
   "cleaned_captions": [
     {"start": 0.0, "end": 1.8, "text": "short mobile phrase (3-5 words)"}
   ],
@@ -49,7 +69,7 @@ Return STRICT, VALID JSON ONLY (no markdown fences, no commentary) matching this
     {"start": 7.5, "end": 10.2, "scale": 1.12, "reason": "key takeaway"}
   ],
   "visual_cues": [
-    {"start": 12.0, "end": 15.0, "layout": "split_top", "prompt": "detailed dark-mode visual prompt matching what was said"}
+    {"start": 12.0, "end": 15.0, "layout": "split_top", "prompt": "crisp dark-slate charcoal editorial visual matching what was said"}
   ],
   "callouts": [
     {"start": 12.0, "end": 15.0, "title": "SHORT TITLE", "subtitle": "concise educational note"}
@@ -63,12 +83,17 @@ Return STRICT, VALID JSON ONLY (no markdown fences, no commentary) matching this
 }
 
 RULES:
+- hook_text: concise 3-6 word educational hook badge (<= 42 chars) summarizing the opening point.
 - cleaned_captions: timestamp-aligned phrases strictly inside the audio duration in the requested caption_language:
   * "tanglish": clean, natural Romanized Tamil + English (e.g., "Market open aagumbothu liquidity sweep paarunga").
   * "english": clean natural English translation/subtitles preserving trading acronyms.
   * "tamil": natural Tamil Unicode script preserving English trading acronyms (ICT, SMC, FVG, XAUUSD, SL, TP).
 - zooms: scale MUST be between 1.08 and 1.15. Keep durations 2-4 seconds on key points.
-- visual_cues: layout MUST be one of "split_top", "pip", or "fullscreen". Match prompts directly to what the speaker actually said (e.g., dark-mode candlestick/SMC chart breakdown, cinematic trading studio, emotional mindset visual). No text clutter or profit numbers.
+- visual_cues:
+  * Keep the first 3.0 seconds (the hook) CLEAR of fullscreen overlays: if start < 3.0, layout MUST be "split_top" or "pip", or start >= 3.0.
+  * layout MUST be one of "split_top", "pip", or "fullscreen".
+  * Prefer crisp dark-slate/charcoal editorial visuals (#1e293b lighting, clean geometric forms, trading workspace, mindset scenes).
+  * DO NOT request pure black #000000 backgrounds or messy AI-drawn candlestick numbers/axes text.
 - callouts: concise pop-up cards (title <= 32 chars, subtitle <= 48 chars).
 - sfx_cues: type MUST be one of "whoosh", "pop", or "riser". Align with zooms, visual cues, and callouts.
 - viral_clips: ONLY populate (1-3 windows of 30-60s each) if total duration > 90 seconds; otherwise return [].
@@ -79,6 +104,25 @@ def _strip_code_fences(text: str) -> str:
     cleaned = text.strip()
     match = re.match(r"^```(?:json)?\s*(.*?)\s*```$", cleaned, flags=re.DOTALL | re.IGNORECASE)
     return match.group(1).strip() if match else cleaned
+
+
+def _redact_secret(text: str, secret: str) -> str:
+    if not text:
+        return ""
+    out = str(text)
+    if secret and secret.strip():
+        out = out.replace(secret.strip(), "[REDACTED]")
+    return out
+
+
+def _read_http_error_body(exc: urllib.error.HTTPError, api_key: str = "", limit: int = 240) -> str:
+    try:
+        raw = exc.read()
+        decoded = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+    except Exception:
+        decoded = str(getattr(exc, "reason", "") or "")
+    compact = re.sub(r"\s+", " ", decoded).strip()
+    return _redact_secret(compact, api_key)[:limit]
 
 
 def _safe_float(value: Any, default: float = 0.0) -> float:
@@ -146,6 +190,7 @@ def build_local_edit_plan(
     caption_language: str = captions.DEFAULT_CAPTION_LANGUAGE,
     duration: float | None = None,
     note: str = "GEMINI_API_KEY not configured — used deterministic local planner.",
+    hook_text: str = "",
 ) -> dict[str, Any]:
     """Build deterministic ₹0 local edit plan (rhythmic punch-in zooms every ~8s + raw Whisper captions)."""
     lang = captions.normalize_caption_language(caption_language)
@@ -217,6 +262,7 @@ def build_local_edit_plan(
         "planner": "local_fallback",
         "model": "deterministic-local",
         "note": note,
+        "hook_text": str(hook_text or "").strip()[:42],
         "cleaned_captions": raw_caps,
         "retake_cuts": [],
         "zooms": zooms,
@@ -235,6 +281,7 @@ def sanitize_edit_plan(
     caption_language: str,
     duration: float,
     model_name: str,
+    note: str | None = None,
 ) -> dict[str, Any]:
     """Validate and clamp Gemini JSON output into a safe Remotion-ready edit_plan dict."""
     lang = captions.normalize_caption_language(caption_language)
@@ -242,6 +289,8 @@ def sanitize_edit_plan(
     detected_lang = str((words_data or {}).get("detected_language") or "unknown")
     fallback_caps = _extract_raw_captions(words_data)
     max_dur = max(0.0, float(duration))
+
+    hook_text = str(raw_plan.get("hook_text") or "").strip()[:42]
 
     cleaned_caps: list[dict[str, Any]] = []
     for item in raw_plan.get("cleaned_captions") or []:
@@ -308,6 +357,9 @@ def sanitize_edit_plan(
         layout = str(item.get("layout") or "split_top").strip().lower()
         if layout not in VALID_LAYOUTS:
             layout = "split_top"
+        # Enforce hook clarity: never allow fullscreen overlay during the first 3.0s
+        if s < HOOK_CLEAR_SECONDS and layout == "fullscreen":
+            layout = "split_top"
         visual_cues.append(
             {
                 "start": s,
@@ -367,6 +419,7 @@ def sanitize_edit_plan(
                     }
                 )
 
+    plan_note = note or f"Planned by Gemini ({model_name}) with bilingual Tamil/English/Tanglish understanding."
     return {
         "schema_version": "1.0",
         "episode_id": episode_id,
@@ -376,7 +429,8 @@ def sanitize_edit_plan(
         "duration": round(max_dur, 3),
         "planner": "gemini",
         "model": model_name,
-        "note": f"Planned by Gemini ({model_name}) with bilingual Tamil/English/Tanglish understanding.",
+        "note": plan_note,
+        "hook_text": hook_text,
         "cleaned_captions": cleaned_caps,
         "retake_cuts": retake_cuts,
         "zooms": zooms,
@@ -416,6 +470,61 @@ def _build_gemini_user_prompt(
     )
 
 
+def list_gemini_models(api_key: str, timeout: int = 30) -> list[dict[str, Any]]:
+    """Call GET /v1beta/models once to discover available models for the supplied key."""
+    req = urllib.request.Request(
+        GEMINI_API_BASE,
+        headers={
+            "x-goog-api-key": api_key.strip(),
+            "User-Agent": "Trading-edit-agent/0.5",
+        },
+        method="GET",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    models = data.get("models") or []
+    return [m for m in models if isinstance(m, dict)]
+
+
+def select_best_flash_model(
+    models: list[dict[str, Any]],
+    exclude: set[str] | None = None,
+) -> str | None:
+    """Pick the newest non-preview flash model supporting generateContent."""
+    excluded = {m.strip().lower().removeprefix("models/") for m in (exclude or set()) if m}
+    candidates: list[tuple[tuple[tuple[int, int, int], int, int], str]] = []
+
+    for item in models or []:
+        raw_name = str(item.get("name") or "").strip()
+        if not raw_name:
+            continue
+        model_id = raw_name.removeprefix("models/").strip()
+        lower = model_id.lower()
+        if lower in excluded:
+            continue
+        methods = item.get("supportedGenerationMethods") or []
+        if "generateContent" not in methods:
+            continue
+        if "gemini" not in lower or "flash" not in lower:
+            continue
+        if any(tok in lower for tok in _EXCLUDED_MODEL_TOKENS):
+            continue
+
+        vm = _MODEL_VERSION_RE.search(lower)
+        version = (
+            int(vm.group(1)) if vm and vm.group(1) else 0,
+            int(vm.group(2)) if vm and vm.group(2) else 0,
+            int(vm.group(3)) if vm and vm.group(3) else 0,
+        )
+        non_lite = 0 if "lite" in lower else 1
+        candidates.append(((version, non_lite, -len(lower)), model_id))
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda pair: pair[0], reverse=True)
+    return candidates[0][1]
+
+
 def call_gemini_director(
     words_data: dict[str, Any] | None,
     api_key: str,
@@ -426,7 +535,7 @@ def call_gemini_director(
     timeout: int = 90,
 ) -> dict[str, Any]:
     """Call Gemini REST API via stdlib urllib.request and return parsed JSON dict."""
-    chosen_model = (model or DEFAULT_GEMINI_MODEL).strip()
+    chosen_model = (model or DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
     url = f"{GEMINI_API_BASE}/{chosen_model}:generateContent"
     user_prompt = _build_gemini_user_prompt(words_data, style_name, caption_language, duration)
     body = {
@@ -443,7 +552,7 @@ def call_gemini_director(
         headers={
             "Content-Type": "application/json",
             "x-goog-api-key": api_key.strip(),
-            "User-Agent": "Trading-edit-agent/0.4",
+            "User-Agent": "Trading-edit-agent/0.5",
         },
         method="POST",
     )
@@ -481,12 +590,13 @@ def create_edit_plan(
     env: dict[str, str] | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Run Gemini AI Director with non-blocking ₹0 deterministic local fallback."""
+    """Run Gemini AI Director with ListModels 404 fallback and non-blocking ₹0 local fallback."""
     environ = os.environ if env is None else env
     lang = captions.normalize_caption_language(caption_language)
     total_dur = _infer_duration(words_data, duration=duration)
-    api_key = environ.get("GEMINI_API_KEY", "").strip()
-    model_name = environ.get("GEMINI_MODEL", "").strip() or DEFAULT_GEMINI_MODEL
+    api_key = (environ.get("GEMINI_API_KEY") or "").strip()
+    # Explicitly guard against empty env var string (e.g. unset GitHub Actions secret passed as "")
+    model_name = (environ.get("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
 
     warnings: list[str] = []
     if dry_run:
@@ -515,6 +625,8 @@ def create_edit_plan(
             note=note,
         )
     else:
+        plan = None
+        last_note = ""
         try:
             raw_json = call_gemini_director(
                 words_data=words_data,
@@ -534,29 +646,83 @@ def create_edit_plan(
                 model_name=model_name,
             )
         except urllib.error.HTTPError as exc:
-            if exc.code == 429:
-                note = "Gemini API HTTP 429 (rate-limited) — fell back to deterministic local planner."
+            err_body = _read_http_error_body(exc, api_key=api_key)
+            if exc.code == 404:
+                retry_note = ""
+                try:
+                    available_models = list_gemini_models(api_key=api_key)
+                    discovered = select_best_flash_model(available_models, exclude={model_name})
+                except Exception as list_exc:
+                    discovered = None
+                    retry_note = f"; ListModels failed: {_redact_secret(str(list_exc)[:120], api_key)}"
+
+                if discovered:
+                    try:
+                        raw_json = call_gemini_director(
+                            words_data=words_data,
+                            api_key=api_key,
+                            model=discovered,
+                            style_name=style_name,
+                            caption_language=lang,
+                            duration=total_dur,
+                        )
+                        plan = sanitize_edit_plan(
+                            raw_plan=raw_json,
+                            words_data=words_data,
+                            episode_id=episode_id,
+                            style_name=style_name,
+                            caption_language=lang,
+                            duration=total_dur,
+                            model_name=discovered,
+                            note=(
+                                f"Configured model `{model_name}` returned HTTP 404; "
+                                f"auto-discovered and succeeded with `{discovered}`."
+                            ),
+                        )
+                        warnings.append(
+                            f"AI Director: `{model_name}` returned HTTP 404; retried successfully with `{discovered}`."
+                        )
+                    except urllib.error.HTTPError as retry_exc:
+                        retry_body = _read_http_error_body(retry_exc, api_key=api_key)
+                        last_note = (
+                            f"Gemini HTTP 404 on `{model_name}` ({err_body or 'no body'}); "
+                            f"retry on `{discovered}` returned HTTP {retry_exc.code} ({retry_body or 'no body'}) — "
+                            f"fell back to deterministic local planner."
+                        )
+                    except Exception as retry_exc:
+                        last_note = (
+                            f"Gemini HTTP 404 on `{model_name}` ({err_body or 'no body'}); "
+                            f"retry on `{discovered}` failed ({_redact_secret(str(retry_exc)[:120], api_key)}) — "
+                            f"fell back to deterministic local planner."
+                        )
+                else:
+                    last_note = (
+                        f"Gemini HTTP 404 on `{model_name}` ({err_body or 'no body'}) and no alternate "
+                        f"flash generateContent model discovered{retry_note} — fell back to deterministic local planner."
+                    )
+            elif exc.code == 429:
+                last_note = (
+                    f"Gemini API HTTP 429 (rate-limited) on `{model_name}` ({err_body or 'no body'}) — "
+                    f"fell back to deterministic local planner."
+                )
             else:
-                note = f"Gemini API HTTP {exc.code} — fell back to deterministic local planner."
-            warnings.append(f"AI Director: {note}")
-            plan = build_local_edit_plan(
-                words_data=words_data,
-                episode_id=episode_id,
-                style_name=style_name,
-                caption_language=lang,
-                duration=total_dur,
-                note=note,
-            )
+                last_note = (
+                    f"Gemini API HTTP {exc.code} on `{model_name}` ({err_body or 'no body'}) — "
+                    f"fell back to deterministic local planner."
+                )
         except (urllib.error.URLError, OSError, ValueError, KeyError, json.JSONDecodeError, TimeoutError) as exc:
-            note = f"Gemini API unavailable ({str(exc)[:120]}) — fell back to deterministic local planner."
-            warnings.append(f"AI Director: {note}")
+            err_msg = _redact_secret(str(exc)[:140], api_key)
+            last_note = f"Gemini API unavailable on `{model_name}` ({err_msg}) — fell back to deterministic local planner."
+
+        if plan is None:
+            warnings.append(f"AI Director: {last_note}")
             plan = build_local_edit_plan(
                 words_data=words_data,
                 episode_id=episode_id,
                 style_name=style_name,
                 caption_language=lang,
                 duration=total_dur,
-                note=note,
+                note=last_note,
             )
 
     plan_path: str | None = None

@@ -9,6 +9,8 @@
 *.mp3
 *.aac
 *.flac
+!assets/sfx/*.wav
+!assets/sfx/*.mp3
 
 # Temporary working directory
 tmp/

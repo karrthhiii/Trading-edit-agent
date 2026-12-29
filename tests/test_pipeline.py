@@ -713,5 +713,295 @@ class TestStylesMusicAndCLI(unittest.TestCase):
             self.assertIn(f"secrets.{secret}", wf_text)
 
 
+class TestRootCauseRegressions(unittest.TestCase):
+    def test_whisper_loads_wav_to_float32_array_never_passes_path(self) -> None:
+        import io
+        import struct
+        import sys
+        import types
+        import wave
+
+        class FakeArray(list):
+            def __init__(self, data, dtype=None):
+                super().__init__(data)
+                self.dtype = dtype
+
+            @property
+            def size(self) -> int:
+                return len(self)
+
+            def astype(self, dtype):
+                return FakeArray([float(x) for x in self], dtype=dtype)
+
+            def __truediv__(self, val):
+                return FakeArray([x / val for x in self], dtype=self.dtype)
+
+        fake_np = types.ModuleType("numpy")
+        fake_np.float32 = "float32"
+        fake_np.int16 = "int16"
+        fake_np.zeros = lambda n, dtype=None: FakeArray([0.0] * n, dtype=dtype)
+        fake_np.frombuffer = lambda buf, dtype=None: FakeArray(
+            list(struct.unpack(f"<{len(buf) // 2}h", buf)), dtype=dtype
+        )
+        fake_np.clip = lambda arr, lo, hi: FakeArray([max(lo, min(hi, x)) for x in arr], dtype=arr.dtype)
+        fake_np.ascontiguousarray = lambda arr, dtype=None: FakeArray(list(arr), dtype=dtype)
+
+        captured: dict[str, object] = {}
+
+        class FakeModel:
+            def __init__(self, model_size, device=None, compute_type=None):
+                captured["model_size"] = model_size
+
+            def transcribe(self, audio, **kwargs):
+                captured["audio_arg"] = audio
+                captured["kwargs"] = kwargs
+                info = mock.Mock(language="ta", language_probability=0.92)
+                seg = mock.Mock(
+                    start=0.0,
+                    end=1.0,
+                    text="Market open",
+                    words=[mock.Mock(word="Market", start=0.0, end=0.5), mock.Mock(word="open", start=0.5, end=1.0)],
+                )
+                return [seg], info
+
+        fake_fw = types.ModuleType("faster_whisper")
+        fake_fw.WhisperModel = FakeModel
+
+        with tempfile.TemporaryDirectory() as td:
+            wav_path = Path(td) / "sample.wav"
+            with wave.open(str(wav_path), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(16000)
+                wf.writeframes(struct.pack("<4h", 0, 16384, -16384, 32767))
+
+            with mock.patch.dict(sys.modules, {"numpy": fake_np, "faster_whisper": fake_fw}), \
+                 mock.patch.object(captions, "get_installed_versions", return_value={"faster-whisper": "1.2.1", "av": "18.1.0"}):
+                res = captions.generate_captions(
+                    trimmed_media_path="unused.mp4",
+                    out_dir=td,
+                    stem="ep_test",
+                    episode_id="ep_test",
+                    wav_input_path=wav_path,
+                )
+
+        self.assertTrue(res["ok"])
+        self.assertNotIsInstance(captured["audio_arg"], (str, Path))
+        self.assertEqual(getattr(captured["audio_arg"], "dtype", None), "float32")
+        self.assertAlmostEqual(captured["audio_arg"][1], 0.5, places=3)
+        self.assertAlmostEqual(captured["audio_arg"][2], -0.5, places=3)
+        self.assertEqual(res["detected_language"], "ta")
+        self.assertGreaterEqual(res["caption_line_count"], 1)
+
+        # Verify version diagnostics appear when transcribe raises PyAV-like error
+        class FailingModel(FakeModel):
+            def transcribe(self, audio, **kwargs):
+                raise TypeError("open() got an unexpected keyword argument 'metadata_errors'")
+
+        fake_fw_fail = types.ModuleType("faster_whisper")
+        fake_fw_fail.WhisperModel = FailingModel
+        with tempfile.TemporaryDirectory() as td:
+            wav_path = Path(td) / "sample.wav"
+            with wave.open(str(wav_path), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(16000)
+                wf.writeframes(struct.pack("<2h", 0, 1000))
+            with mock.patch.dict(sys.modules, {"numpy": fake_np, "faster_whisper": fake_fw_fail}), \
+                 mock.patch.object(captions, "get_installed_versions", return_value={"faster-whisper": "1.2.1", "av": "19.0.1"}):
+                fail_res = captions.generate_captions(
+                    trimmed_media_path="unused.mp4", out_dir=td, stem="ep_fail", wav_input_path=wav_path
+                )
+        self.assertFalse(fail_res["ok"])
+        self.assertIn("faster-whisper=1.2.1", fail_res["blocked"][0]["detail"])
+        self.assertIn("av=19.0.1", fail_res["blocked"][0]["detail"])
+        self.assertTrue(fail_res["warnings"])
+
+    def test_director_empty_model_404_redaction_and_list_models_fallback(self) -> None:
+        import io
+
+        secret = "SUPER_SECRET_GEMINI_KEY_XYZ"
+        called_models: list[str] = []
+
+        def fake_call(words_data, api_key, model=None, **kwargs):
+            called_models.append(model)
+            if model == "gemini-2.5-flash":
+                body = io.BytesIO(f'{{"error":{{"message":"model not found for key {secret}"}}}}'.encode("utf-8"))
+                raise urllib.error.HTTPError("https://generativelanguage.googleapis.com", 404, "Not Found", {}, body)
+            return {
+                "hook_text": "Wait for liquidity sweep",
+                "cleaned_captions": [{"start": 0.0, "end": 2.0, "text": "Liquidity sweep paarunga"}],
+                "visual_cues": [{"start": 0.5, "end": 2.8, "layout": "fullscreen", "prompt": "Dark-slate editorial desk"}],
+                "zooms": [{"start": 1.0, "end": 3.0, "scale": 1.12}],
+                "callouts": [],
+                "sfx_cues": [{"time": 1.0, "type": "whoosh"}],
+                "viral_clips": [],
+            }
+
+        fake_models = [
+            {"name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/gemini-embedding-001", "supportedGenerationMethods": ["embedContent"]},
+            {"name": "models/gemini-3.5-flash-tts", "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/gemini-3.8-flash-image-preview", "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/gemini-3.5-flash-lite", "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/gemini-3.8-flash", "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/gemini-4.0-flash-thinking", "supportedGenerationMethods": ["generateContent"]},
+        ]
+
+        with mock.patch.object(director, "call_gemini_director", side_effect=fake_call), \
+             mock.patch.object(director, "list_gemini_models", return_value=fake_models) as m_list:
+            res = director.create_edit_plan(
+                words_data={"detected_language": "ta", "phrases": [{"start": 0.0, "end": 2.0, "text": "raw"}]},
+                episode_id="ep_404_ok",
+                duration=20.0,
+                env={"GEMINI_API_KEY": f"  {secret}  ", "GEMINI_MODEL": ""},
+            )
+
+        m_list.assert_called_once()
+        self.assertEqual(called_models, ["gemini-2.5-flash", "gemini-3.8-flash"])
+        plan = res["edit_plan"]
+        self.assertEqual(plan["planner"], "gemini")
+        self.assertEqual(plan["model"], "gemini-3.8-flash")
+        self.assertEqual(plan["hook_text"], "Wait for liquidity sweep")
+        # Opening 3.0s hook rule enforced: fullscreen -> split_top
+        self.assertEqual(plan["visual_cues"][0]["layout"], "split_top")
+        self.assertNotIn(secret, plan["note"])
+
+        # Also verify key redaction when ListModels fails after HTTP 404
+        def always_404(words_data, api_key, model=None, **kwargs):
+            body = io.BytesIO(f"Not found using {secret}".encode("utf-8"))
+            raise urllib.error.HTTPError("https://generativelanguage.googleapis.com", 404, "Not Found", {}, body)
+
+        with mock.patch.object(director, "call_gemini_director", side_effect=always_404), \
+             mock.patch.object(director, "list_gemini_models", return_value=[]):
+            fail_res = director.create_edit_plan(
+                words_data={"detected_language": "ta", "phrases": []},
+                episode_id="ep_404_fail",
+                duration=20.0,
+                env={"GEMINI_API_KEY": secret, "GEMINI_MODEL": ""},
+            )
+        self.assertEqual(fail_res["edit_plan"]["planner"], "local_fallback")
+        self.assertIn("gemini-2.5-flash", fail_res["edit_plan"]["note"])
+        self.assertIn("Not found using [REDACTED]", fail_res["edit_plan"]["note"])
+        self.assertNotIn(secret, fail_res["edit_plan"]["note"])
+
+    def test_run_batch_skips_template_broll_on_custom_video_url(self) -> None:
+        sample = [{"start": 1.0, "duration": 2.0, "query": "stock chart candlestick"}]
+        kept_default, skipped_default = run_batch.resolve_spec_broll_cues(sample, video_url="", use_spec_broll=False)
+        self.assertEqual(len(kept_default), 1)
+        self.assertFalse(skipped_default)
+
+        dropped, skipped_url = run_batch.resolve_spec_broll_cues(
+            sample, video_url="https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrSt/view", use_spec_broll=False
+        )
+        self.assertEqual(dropped, [])
+        self.assertTrue(skipped_url)
+
+        kept_explicit, skipped_explicit = run_batch.resolve_spec_broll_cues(
+            sample, video_url="https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrSt/view", use_spec_broll=True
+        )
+        self.assertEqual(len(kept_explicit), 1)
+        self.assertFalse(skipped_explicit)
+
+    def test_visual_generator_rejects_near_black_png(self) -> None:
+        import struct
+        import zlib
+
+        def write_solid_png(path: Path, r: int, g: int, b: int, size: int = 16) -> None:
+            raw = b"".join(b"\x00" + bytes([r, g, b]) * size for _ in range(size))
+
+            def chunk(ctype: bytes, data: bytes) -> bytes:
+                return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", zlib.crc32(ctype + data) & 0xFFFFFFFF)
+
+            ihdr = struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)
+            path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+        with tempfile.TemporaryDirectory() as td:
+            black_png = Path(td) / "black.png"
+            slate_png = Path(td) / "slate.png"
+            write_solid_png(black_png, 2, 2, 2)
+            write_solid_png(slate_png, 38, 52, 72)
+
+            ok_black, stats_black = visual_generator.check_image_brightness(black_png)
+            self.assertFalse(ok_black)
+            self.assertLess(stats_black["mean_luma"], 15.0)
+
+            ok_slate, stats_slate = visual_generator.check_image_brightness(slate_png)
+            self.assertTrue(ok_slate)
+            self.assertGreaterEqual(stats_slate["mean_luma"], 15.0)
+
+            # End-to-end rejection unlinks poisoned near-black image and skips cleanly
+            plan = {"visual_cues": [{"start": 1.0, "end": 4.0, "layout": "fullscreen", "prompt": "dark candle"}]}
+            with mock.patch.object(visual_generator, "generate_cloudflare_image", return_value=black_png):
+                assets, blocked = visual_generator.generate_visuals_from_edit_plan(
+                    plan, work_dir=td, env={"CF_ACCOUNT_ID": "a", "CF_API_TOKEN": "t"}
+                )
+            self.assertEqual(blocked, [])
+            self.assertEqual(assets[0]["source_type"], "rejected_near_black")
+            self.assertEqual(assets[0]["status"], "skipped")
+            self.assertEqual(assets[0]["layout"], "split_top")  # hook guard also enforced
+            self.assertFalse(black_png.exists())
+
+    def test_silence_cut_adaptive_threshold_and_removed_duration(self) -> None:
+        self.assertIn("afftdn=nf=-25", " ".join(silence_cut.build_denoise_wav_cmd("raw.mp4", "clean.wav")))
+        self.assertEqual(silence_cut.compute_adaptive_noise_db(-32.0, -16.0), -28.0)
+        self.assertEqual(silence_cut.compute_adaptive_noise_db(-32.0, -5.0), -22.0)   # clamped max
+        self.assertEqual(silence_cut.compute_adaptive_noise_db(-42.0, None), -38.0)   # clamped min
+
+        responses = [
+            mock.Mock(returncode=0, stdout="", stderr="mean_volume: -18.0 dB"),  # volumedetect
+            mock.Mock(returncode=0, stdout="", stderr=""),                       # silencedetect pass 1 -> 0 silences
+            mock.Mock(
+                returncode=0,
+                stdout="",
+                stderr="silence_start: 2.0\nsilence_end: 3.5 | silence_duration: 1.5\n",
+            ),  # adaptive retry finds pause
+        ]
+        with mock.patch("pipeline.silence_cut.shutil.which", return_value="/usr/bin/ffmpeg"), \
+             mock.patch("pipeline.silence_cut.subprocess.run", side_effect=responses):
+            res = silence_cut.detect_silences("clean.wav", total_duration=10.0, profile_name="short_form")
+
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["adaptive_retry"])
+        self.assertEqual(len(res["silences"]), 1)
+        self.assertGreater(res["removed_duration"], 1.0)
+        self.assertEqual(res["mean_volume_db"], -18.0)
+
+    def test_committed_sfx_wavs_valid_and_loaded(self) -> None:
+        import wave
+
+        sfx_map = render.find_sfx_map("assets/sfx")
+        self.assertEqual(set(sfx_map.keys()), {"whoosh", "pop", "riser"})
+        for name in ("whoosh", "pop", "riser"):
+            path = sfx_map[name]
+            self.assertEqual(path.suffix.lower(), ".wav")
+            self.assertGreater(path.stat().st_size, 1000)
+            with wave.open(str(path), "rb") as wf:
+                self.assertEqual(wf.getnchannels(), 1)
+                self.assertEqual(wf.getsampwidth(), 2)
+                self.assertEqual(wf.getframerate(), 44100)
+                self.assertGreater(wf.getnframes(), 1000)
+
+    def test_hook_badge_progress_bar_and_requirements_pin(self) -> None:
+        cmd = " ".join(
+            render.build_post_overlay_cmd(
+                base_video_path="tmp/base.mp4",
+                output_path="out/ep/final.mp4",
+                format_name="reel_9x16",
+                font_path="/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                duration_seconds=42.0,
+                hook_text="Wait for liquidity sweep",
+            )
+        )
+        self.assertIn("0xF5B700", cmd)
+        self.assertIn("overlay=x='-w+w*min(t/42.000,1)':y=H-20", cmd)
+        self.assertIn("WAIT FOR LIQUIDITY SWEEP", cmd)
+        self.assertIn("enable='between(t,0.000,2.500)'", cmd)
+
+        reqs = Path("requirements.txt").read_text(encoding="utf-8")
+        self.assertIn("numpy", reqs)
+        self.assertIn("av>=11,<19", reqs)
+
+
 if __name__ == "__main__":
     unittest.main()

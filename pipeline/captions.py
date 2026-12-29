@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import importlib.metadata
 import json
 import shutil
 import subprocess
+import wave
 from pathlib import Path
 from typing import Any
 
@@ -442,6 +444,50 @@ def extract_trimmed_audio_wav(
     return {"ok": True, "wav_path": str(out_wav), "blocked": []}
 
 
+def get_installed_versions() -> dict[str, str]:
+    """Return installed faster-whisper and av package versions for diagnostics."""
+    versions: dict[str, str] = {}
+    for pkg in ("faster-whisper", "av"):
+        try:
+            versions[pkg] = importlib.metadata.version(pkg)
+        except importlib.metadata.PackageNotFoundError:
+            versions[pkg] = "not-installed"
+    return versions
+
+
+def load_wav_float32(wav_path: str | Path, target_sample_rate: int = 16000) -> Any:
+    """Load a PCM WAV file via stdlib wave into a 1D float32 NumPy array in [-1.0, 1.0].
+
+    Avoids PyAV's av.open(..., metadata_errors=...) crash inside faster-whisper.
+    """
+    import numpy as np  # type: ignore[import-not-found]
+
+    with wave.open(str(wav_path), "rb") as wf:
+        sample_width = wf.getsampwidth()
+        n_channels = wf.getnchannels()
+        sample_rate = wf.getframerate()
+        n_frames = wf.getnframes()
+        raw_frames = wf.readframes(n_frames)
+
+    if sample_width != 2:
+        raise ValueError(f"Expected 16-bit PCM WAV (sampwidth=2), got sampwidth={sample_width}")
+    if not raw_frames:
+        return np.zeros(0, dtype=np.float32)
+
+    samples = np.frombuffer(raw_frames, dtype=np.int16).astype(np.float32) / 32768.0
+    if n_channels > 1:
+        usable = (samples.size // n_channels) * n_channels
+        samples = samples[:usable].reshape(-1, n_channels).mean(axis=1)
+
+    if sample_rate != target_sample_rate and samples.size > 1 and sample_rate > 0:
+        out_len = max(1, int(round(samples.size * (float(target_sample_rate) / float(sample_rate)))))
+        old_idx = np.linspace(0.0, 1.0, num=samples.size, dtype=np.float32)
+        new_idx = np.linspace(0.0, 1.0, num=out_len, dtype=np.float32)
+        samples = np.interp(new_idx, old_idx, samples)
+
+    return np.ascontiguousarray(np.clip(samples, -1.0, 1.0), dtype=np.float32)
+
+
 def generate_captions(
     trimmed_media_path: str | Path,
     out_dir: str | Path,
@@ -457,10 +503,14 @@ def generate_captions(
     caption_language: str = DEFAULT_CAPTION_LANGUAGE,
     episode_id: str | None = None,
     denoise_audio: bool = False,
+    wav_input_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Run faster-whisper (small, CPU int8, auto-detect) on noise-reduced trimmed media."""
+    """Run faster-whisper (small, CPU int8, auto-detect) on a float32 NumPy array from denoised WAV."""
     lang = normalize_caption_language(caption_language)
     font_name = get_font_for_language(lang)
+    versions = get_installed_versions()
+    version_tag = f"faster-whisper={versions['faster-whisper']}, av={versions['av']}"
+
     try:
         from faster_whisper import WhisperModel  # type: ignore[import-not-found]
     except ImportError:
@@ -477,41 +527,48 @@ def generate_captions(
             "font_name": font_name,
             "caption_line_count": 0,
             "dialogue_count": 0,
-            "warnings": [],
+            "versions": versions,
+            "warnings": [f"Captions skipped: faster-whisper not installed ({version_tag})."],
             "blocked": [
                 {
                     "stage": "captions",
                     "reason": "faster-whisper is not installed",
-                    "detail": "Install with: pip install faster-whisper (CPU int8 mode)",
+                    "detail": f"Install with: pip install -r requirements.txt ({version_tag})",
                 }
             ],
         }
 
-    wav_path = Path(tmp_dir) / f"{stem}_trimmed.wav"
-    ext_res = extract_trimmed_audio_wav(trimmed_media_path, wav_path, denoise=denoise_audio)
-    if not ext_res["ok"]:
-        return {
-            "ok": False,
-            "srt_path": None,
-            "ass_path": None,
-            "words_path": None,
-            "words_data": None,
-            "phrases": [],
-            "detected_language": "unknown",
-            "language_probability": 0.0,
-            "caption_language": lang,
-            "font_name": font_name,
-            "caption_line_count": 0,
-            "dialogue_count": 0,
-            "warnings": [],
-            "blocked": ext_res["blocked"],
-        }
+    if wav_input_path and Path(wav_input_path).is_file():
+        wav_path = Path(wav_input_path)
+    else:
+        wav_path = Path(tmp_dir) / f"{stem}_trimmed.wav"
+        ext_res = extract_trimmed_audio_wav(trimmed_media_path, wav_path, denoise=denoise_audio)
+        if not ext_res["ok"]:
+            return {
+                "ok": False,
+                "srt_path": None,
+                "ass_path": None,
+                "words_path": None,
+                "words_data": None,
+                "phrases": [],
+                "detected_language": "unknown",
+                "language_probability": 0.0,
+                "caption_language": lang,
+                "font_name": font_name,
+                "caption_line_count": 0,
+                "dialogue_count": 0,
+                "versions": versions,
+                "warnings": [f"Captions audio extraction failed ({version_tag})."],
+                "blocked": ext_res["blocked"],
+            }
 
     initial_prompt = load_glossary_prompt(glossary_path) if use_glossary else ""
     try:
+        audio_array = load_wav_float32(wav_path, target_sample_rate=16000)
         model = WhisperModel(model_size, device="cpu", compute_type="int8")
+        # Pass 1D float32 NumPy array directly to bypass PyAV av.open(..., metadata_errors=...) crashes
         raw_segments, info = model.transcribe(
-            str(wav_path),
+            audio_array,
             language=None,  # Auto-detect Tamil / English / Tanglish
             beam_size=5,
             vad_filter=True,
@@ -542,6 +599,7 @@ def generate_captions(
                 }
             )
     except Exception as exc:
+        err_detail = f"{str(exc)[:240]} ({version_tag})"
         return {
             "ok": False,
             "srt_path": None,
@@ -555,9 +613,10 @@ def generate_captions(
             "font_name": font_name,
             "caption_line_count": 0,
             "dialogue_count": 0,
-            "warnings": [],
+            "versions": versions,
+            "warnings": [f"faster-whisper transcription failed: {err_detail}"],
             "blocked": [
-                {"stage": "captions", "reason": "faster-whisper transcription failed", "detail": str(exc)[:300]}
+                {"stage": "captions", "reason": "faster-whisper transcription failed", "detail": err_detail}
             ],
         }
 
@@ -581,6 +640,7 @@ def generate_captions(
         "language_probability": language_probability,
         "caption_language": lang,
         "font_name": font_name,
+        "versions": versions,
         "segments": segments,
         "words": flat_words,
         "phrases": phrases,
@@ -604,6 +664,7 @@ def generate_captions(
         "font_name": font_name,
         "caption_line_count": len(phrases),
         "dialogue_count": dialogue_count,
+        "versions": versions,
         "warnings": warnings,
         "blocked": [],
     }
