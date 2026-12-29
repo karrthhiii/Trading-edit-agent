@@ -264,6 +264,12 @@ def parse_ffprobe_json(data: dict[str, Any]) -> dict[str, Any]:
     except (TypeError, ValueError):
         duration = 0.0
 
+    raw_sr = (audio_stream or {}).get("sample_rate")
+    try:
+        audio_sample_rate = int(raw_sr) if raw_sr else 0
+    except (TypeError, ValueError):
+        audio_sample_rate = 0
+
     metadata = {
         "width": width,
         "height": height,
@@ -273,6 +279,7 @@ def parse_ffprobe_json(data: dict[str, Any]) -> dict[str, Any]:
         "rotation": rotation,
         "video_codec": video_stream.get("codec_name", ""),
         "audio_codec": (audio_stream or {}).get("codec_name", ""),
+        "audio_sample_rate": audio_sample_rate,
     }
     return {"ok": True, "metadata": metadata, "blocked": []}
 

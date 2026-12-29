@@ -53,6 +53,27 @@ on:
           - tanglish
           - english
           - tamil
+      audio_clean_mode:
+        description: "Voice cleanup mode (light EQ/de-ess default, strong adds STFT gate)"
+        required: false
+        default: "light"
+        type: choice
+        options:
+          - light
+          - strong
+      music_bed:
+        description: "Procedural 48kHz NumPy background music bed (sidechain ducked)"
+        required: false
+        default: "off"
+        type: choice
+        options:
+          - off
+          - on
+      whisper_chunks:
+        description: "Use 4.0s overlapping chunk transcription for code-switched Tanglish"
+        required: false
+        default: false
+        type: boolean
 
 jobs:
   edit-batch:
@@ -139,6 +160,9 @@ jobs:
           STYLE: ${{ inputs.style }}
           FORMATS: ${{ inputs.formats }}
           CAPTION_LANGUAGE: ${{ inputs.caption_language }}
+          AUDIO_CLEAN_MODE: ${{ inputs.audio_clean_mode }}
+          MUSIC_BED: ${{ inputs.music_bed }}
+          WHISPER_CHUNKS: ${{ inputs.whisper_chunks }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_MODEL: ${{ secrets.GEMINI_MODEL }}
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
@@ -149,15 +173,32 @@ jobs:
           STYLE_ARG="${STYLE:-lesson}"
           FORMATS_ARG="${FORMATS:-reel_9x16}"
           LANG_ARG="${CAPTION_LANGUAGE:-tanglish}"
+          AUDIO_ARG="${AUDIO_CLEAN_MODE:-light}"
+          MUSIC_ARG="${MUSIC_BED:-off}"
+          EXTRA_ARGS=()
+          if [ "$WHISPER_CHUNKS" = "true" ]; then
+            EXTRA_ARGS+=(--whisper-chunks)
+          fi
           if [ "$SMOKE_TEST" = "true" ]; then
             python3 run_batch.py \
               --spec "$SPEC_PATH" \
               --local-path tmp/smoke_raw.mp4 \
               --style "$STYLE_ARG" \
               --formats "$FORMATS_ARG" \
-              --caption-language "$LANG_ARG"
+              --caption-language "$LANG_ARG" \
+              --audio-clean-mode "$AUDIO_ARG" \
+              --music-bed "$MUSIC_ARG" \
+              "${EXTRA_ARGS[@]}"
           else
-            ARGS=(--spec "$SPEC_PATH" --style "$STYLE_ARG" --formats "$FORMATS_ARG" --caption-language "$LANG_ARG")
+            ARGS=(
+              --spec "$SPEC_PATH"
+              --style "$STYLE_ARG"
+              --formats "$FORMATS_ARG"
+              --caption-language "$LANG_ARG"
+              --audio-clean-mode "$AUDIO_ARG"
+              --music-bed "$MUSIC_ARG"
+              "${EXTRA_ARGS[@]}"
+            )
             if [ -n "$VIDEO_URL" ]; then
               ARGS+=(--video-url "$VIDEO_URL")
             fi

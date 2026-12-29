@@ -13,18 +13,15 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from . import audio_clean, faces
+
 DEFAULT_DISCLAIMER = "Educational commentary only. Not financial advice."
 TARGET_FPS = 30
+TARGET_AUDIO_SAMPLE_RATE = audio_clean.TARGET_AUDIO_SAMPLE_RATE
 MICRO_FADE_SECONDS = 0.025
 
-# Universal voice cleanup (rumble + adaptive denoise + gentle mumble gate + soft compression) BEFORE loudnorm
-UNIVERSAL_AUDIO_FILTER = (
-    "highpass=f=115:p=2,lowpass=f=10000,"
-    "afftdn=nr=18:nf=-28:tn=1,"
-    "agate=threshold=0.015:ratio=2.5:attack=15:release=180:range=0.25,"
-    "acompressor=threshold=-20dB:ratio=2.2:attack=12:release=150:makeup=1.5,"
-    "loudnorm=I=-14:TP=-1.5:LRA=11"
-)
+# Phase 1 studio voice polish chain (EQ + de-esser + compressor + limiter + loudnorm) BEFORE final AAC 48kHz
+UNIVERSAL_AUDIO_FILTER = audio_clean.LIGHT_POLISH_FILTER
 TRADING_AUDIO_FILTER = UNIVERSAL_AUDIO_FILTER
 PODCAST_AUDIO_FILTER = UNIVERSAL_AUDIO_FILTER
 AUDIO_FILTER = UNIVERSAL_AUDIO_FILTER  # backwards compatibility
@@ -35,8 +32,9 @@ CAPTION_BURN_FORMATS = {"reel_9x16", "yt_short"}
 
 DEFAULT_SFX_DIR = "assets/sfx"
 SFX_EXTS = {".mp3", ".wav"}
-SFX_TYPES = ("whoosh", "pop", "riser")
+SFX_TYPES = ("whoosh", "pop", "riser", "click", "stamp", "tick")
 DEFAULT_SFX_GAIN_DB = -14.0
+BUNDLED_FONTS_DIR = "assets/fonts"
 
 FONT_CANDIDATES = (
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
@@ -76,38 +74,21 @@ def get_x264_preset(preset: str | None = None) -> str:
 def _get_ffmpeg_supported_filters(ffmpeg_bin: str) -> set[str]:
     if ffmpeg_bin in _SUPPORTED_FILTERS_CACHE:
         return _SUPPORTED_FILTERS_CACHE[ffmpeg_bin]
-    supported: set[str] = set()
-    try:
-        proc = subprocess.run([ffmpeg_bin, "-hide_banner", "-filters"], capture_output=True, text=True, timeout=15)
-        if proc.returncode == 0:
-            for line in (proc.stdout or "").splitlines():
-                parts = line.strip().split()
-                if len(parts) >= 2 and "->" in line:
-                    supported.add(parts[1])
-    except Exception:
-        supported = set()
+    supported = audio_clean._get_ffmpeg_supported_filters(ffmpeg_bin)
     _SUPPORTED_FILTERS_CACHE[ffmpeg_bin] = supported
     return supported
 
 
 def resolve_compatible_audio_filter(audio_filter: str, ffmpeg_bin: str | None = None) -> str:
-    """Gracefully strip afftdn/agate only if the active ffmpeg binary lacks them."""
+    """Gracefully strip optional audio filters only if the active ffmpeg binary lacks them."""
     if not audio_filter or not ffmpeg_bin:
         return audio_filter
     supported = _get_ffmpeg_supported_filters(ffmpeg_bin)
-    if not supported:
-        return audio_filter
-    kept_parts: list[str] = []
-    for part in audio_filter.split(","):
-        name = part.split("=", 1)[0].strip()
-        if name in {"afftdn", "agate"} and name not in supported:
-            continue
-        kept_parts.append(part)
-    return ",".join(kept_parts) or audio_filter
+    return audio_clean.resolve_compatible_audio_filter(audio_filter, supported_filters=supported)
 
 
 def get_audio_filter(mode: str = "trading") -> str:
-    """Return the universal denoised + gated + compressed + normalized audio filter chain for all modes."""
+    """Return the universal denoised + EQ + de-essed + compressed + normalized audio filter chain."""
     del mode  # Universal chain applies to ALL modes and styles
     return UNIVERSAL_AUDIO_FILTER
 
@@ -128,8 +109,10 @@ def find_tamil_font(candidates: tuple[str, ...] = TAMIL_FONT_CANDIDATES) -> str 
     return None
 
 
-def find_fonts_dir(default_dir: str = "/usr/share/fonts") -> str | None:
-    """Return system fonts directory when present so libass resolves Noto Sans Tamil reliably."""
+def find_fonts_dir(default_dir: str = "/usr/share/fonts", bundled_dir: str | None = None) -> str | None:
+    """Return explicit bundled fonts dir (when present) or system fonts directory for libass."""
+    if bundled_dir and Path(bundled_dir).is_dir():
+        return str(Path(bundled_dir))
     p = Path(default_dir)
     return str(p) if p.is_dir() else None
 
@@ -187,12 +170,22 @@ def _disclaimer_drawtext(format_name: str, disclaimer: str, font_path: str) -> s
     )
 
 
-def build_static_crop_scale_filter(scale: float, width: int, height: int) -> str:
-    """Build a fast static even-dimension crop+scale filter (replaces slow frame-by-frame zoompan)."""
+def build_static_crop_scale_filter(
+    scale: float,
+    width: int,
+    height: int,
+    face_box: dict[str, float] | None = None,
+) -> str:
+    """Build a fast static even-dimension crop+scale filter (hair-safe face crop when face_box provided)."""
     clamped = max(1.04, min(1.15, float(scale)))
+    if face_box:
+        ax, ay = faces.compute_hair_safe_crop_offsets(clamped, face_box=face_box)
+        pos_expr = f"x=(iw-ow)*{ax:.4f}:y=(ih-oh)*{ay:.4f}"
+    else:
+        pos_expr = "x=(iw-ow)/2:y=(ih-oh)/2"
     return (
         f"crop=w=trunc(iw/{clamped:.3f}/2)*2:h=trunc(ih/{clamped:.3f}/2)*2:"
-        f"x=(iw-ow)/2:y=(ih-oh)/2,"
+        f"{pos_expr},"
         f"scale={width}:{height}:flags=fast_bilinear,setsar=1,format=yuv420p"
     )
 
@@ -247,12 +240,13 @@ def build_zoom_segment_cmd(
     has_audio: bool = True,
     fps: int = TARGET_FPS,
     preset: str | None = None,
+    face_box: dict[str, float] | None = None,
 ) -> list[str]:
-    """Build fast CFR 30fps segment command applying static crop+scale only on zoomed intervals."""
+    """Build fast CFR 30fps segment command applying hair-safe static crop+scale only on zoomed intervals."""
     dur = max(0.05, float(end) - float(start))
     vf_parts = ["setpts=PTS-STARTPTS"]
     if (float(scale) - 1.0) >= 0.04:
-        vf_parts.append(build_static_crop_scale_filter(scale, width=width, height=height))
+        vf_parts.append(build_static_crop_scale_filter(scale, width=width, height=height, face_box=face_box))
     else:
         vf_parts.append("setsar=1,format=yuv420p")
 
@@ -279,7 +273,7 @@ def build_zoom_segment_cmd(
             f"afade=t=in:st=0:d={fade_d:.4f},afade=t=out:st={fade_out_st:.4f}:d={fade_d:.4f},"
             f"asetpts=PTS-STARTPTS"
         )
-        cmd.extend(["-map", "0:a:0?", "-af", af, "-c:a", "aac", "-b:a", "192k"])
+        cmd.extend(["-map", "0:a:0?", "-af", af, "-ar", str(TARGET_AUDIO_SAMPLE_RATE), "-c:a", "aac", "-b:a", "192k"])
     else:
         cmd.append("-an")
 
@@ -313,8 +307,9 @@ def apply_segment_zooms(
     has_audio: bool = True,
     fps: int = TARGET_FPS,
     preset: str | None = None,
+    face_box: dict[str, float] | None = None,
 ) -> dict[str, Any]:
-    """Apply punch-in zooms via fast static crop+scale segments + concat (zero zoompan)."""
+    """Apply punch-in zooms via fast hair-safe static crop+scale segments + concat (zero zoompan)."""
     width, height = FORMAT_DIMENSIONS[format_name]
     slices = split_timeline_for_zooms(total_duration, zooms)
     if not slices or all(sc <= 1.0 + 1e-6 for _, _, sc in slices):
@@ -345,6 +340,7 @@ def apply_segment_zooms(
             has_audio=has_audio,
             fps=fps,
             preset=preset,
+            face_box=face_box,
         )
         cmd[0] = ffmpeg_bin
         try:
@@ -562,7 +558,7 @@ def build_segment_cmd(
         cmd.extend(["-vf", vfilter, "-map", "0:v:0"])
 
     if has_audio:
-        cmd.extend(["-map", "0:a:0?", "-af", af_chain, "-c:a", "aac", "-b:a", "192k"])
+        cmd.extend(["-map", "0:a:0?", "-af", af_chain, "-ar", str(TARGET_AUDIO_SAMPLE_RATE), "-c:a", "aac", "-b:a", "192k"])
     else:
         cmd.append("-an")
 
@@ -769,7 +765,18 @@ def build_post_overlay_cmd(
         cmd.extend(["-filter_complex", ";".join(chain_parts), "-map", "[vfinal]"])
 
     if has_audio:
-        cmd.extend(["-map", "0:a:0?", "-af", "aresample=async=1:first_pts=0,asetpts=PTS-STARTPTS", "-c:a", "aac", "-b:a", "192k"])
+        cmd.extend([
+            "-map",
+            "0:a:0?",
+            "-af",
+            "aresample=async=1:first_pts=0,asetpts=PTS-STARTPTS",
+            "-ar",
+            str(TARGET_AUDIO_SAMPLE_RATE),
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+        ])
     else:
         cmd.append("-an")
 
@@ -937,6 +944,8 @@ def build_sfx_mix_cmd(
         "[aout]",
         "-c:v",
         "copy",
+        "-ar",
+        str(TARGET_AUDIO_SAMPLE_RATE),
         "-c:a",
         "aac",
         "-b:a",
@@ -1013,14 +1022,22 @@ def build_music_mix_cmd(
     music_path: str | Path,
     output_path: str | Path,
     music_volume_db: float = -22.0,
+    use_sidechain: bool = True,
 ) -> list[str]:
-    """Build FFmpeg command to loop music under voice with sidechain ducking (~-22dB)."""
-    filter_complex = (
-        f"[1:a]volume={music_volume_db:g}dB,aresample=async=1[bg_raw];"
-        f"[bg_raw][0:a]sidechaincompress=threshold=0.05:ratio=6:attack=20:release=250[bg_duck];"
-        f"[0:a][bg_duck]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,"
-        f"asetpts=PTS-STARTPTS[aout]"
-    )
+    """Build FFmpeg command to loop music under voice with sidechain ducking (or simple amix normalize=0)."""
+    if use_sidechain:
+        filter_complex = (
+            f"[1:a]volume={music_volume_db:g}dB,aresample={TARGET_AUDIO_SAMPLE_RATE}[bg_raw];"
+            f"[bg_raw][0:a]sidechaincompress=threshold=0.05:ratio=6:attack=20:release=250[bg_duck];"
+            f"[0:a][bg_duck]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,"
+            f"asetpts=PTS-STARTPTS[aout]"
+        )
+    else:
+        filter_complex = (
+            f"[1:a]volume={music_volume_db:g}dB,aresample={TARGET_AUDIO_SAMPLE_RATE}[bg_raw];"
+            f"[0:a][bg_raw]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,"
+            f"asetpts=PTS-STARTPTS[aout]"
+        )
     return [
         "ffmpeg",
         "-y",
@@ -1039,6 +1056,8 @@ def build_music_mix_cmd(
         "[aout]",
         "-c:v",
         "copy",
+        "-ar",
+        str(TARGET_AUDIO_SAMPLE_RATE),
         "-c:a",
         "aac",
         "-b:a",
@@ -1055,7 +1074,7 @@ def mix_background_music(
     output_path: str | Path,
     music_volume_db: float = -22.0,
 ) -> dict[str, Any]:
-    """Mix a looped MP3/WAV track under voice using FFmpeg sidechain ducking."""
+    """Mix a looped MP3/WAV track under voice using sidechain ducking (fallback to amix normalize=0)."""
     ffmpeg_bin = shutil.which("ffmpeg")
     if not ffmpeg_bin:
         return {
@@ -1064,9 +1083,18 @@ def mix_background_music(
             "blocked": [{"stage": "music", "reason": "ffmpeg is not installed in PATH", "detail": ""}],
         }
 
+    supported = _get_ffmpeg_supported_filters(ffmpeg_bin)
+    use_sc = (not supported) or ("sidechaincompress" in supported)
+
     out_path = Path(output_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    cmd = build_music_mix_cmd(video_path, music_path, out_path, music_volume_db=music_volume_db)
+    cmd = build_music_mix_cmd(
+        video_path,
+        music_path,
+        out_path,
+        music_volume_db=music_volume_db,
+        use_sidechain=use_sc,
+    )
     cmd[0] = ffmpeg_bin
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
@@ -1083,7 +1111,7 @@ def mix_background_music(
             "output_path": str(out_path),
             "blocked": [{"stage": "music", "reason": "Music mix error", "detail": err[-300:]}],
         }
-    return {"ok": True, "output_path": str(out_path), "blocked": []}
+    return {"ok": True, "sidechain": use_sc, "output_path": str(out_path), "blocked": []}
 
 
 def render_format(

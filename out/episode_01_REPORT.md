@@ -4,15 +4,17 @@
 - **Style Preset:** `lesson`
 - **Preset Mode:** `trading`
 - **Target Formats:** `reel_9x16`
-- **Caption Language:** `tanglish` (font: `DejaVu Sans`)
+- **Caption Language:** `tanglish` (font: `Inter`)
 - **Detected Speech Language:** `unknown` (prob=0.00)
 - **Caption Line Count:** `0` phrases / `0` ASS dialogue events
+- **Audio Clean Mode:** `light` (48 kHz AAC)
+- **Face Tracking:** Not run (dry-run or skipped)
 - **Run Mode:** dry-run
 - **Status:** `DRY_RUN`
-- **Timestamp:** 2026-12-29 16:42:15 UTC
+- **Timestamp:** 2026-12-29 18:29:06 UTC
 - **Source:** `inbox/episode_01_raw.mp4`
-- **SFX Mixing:** Available: pop, riser, whoosh (-14dB via adelay)
-- **Background Music:** Skipped — no MP3/WAV found in `assets/music/lesson/`
+- **SFX Mixing:** Available: click, pop, riser, stamp, tick, whoosh (-14dB via adelay)
+- **Background Music:** Skipped — no MP3/WAV found in `assets/music/lesson/` (pass --music-bed on for procedural)
 
 ## Timing
 - Not measured (dry-run).

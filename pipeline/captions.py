@@ -20,12 +20,25 @@ CAPTION_LANGUAGES = ("tanglish", "english", "tamil")
 DEFAULT_CAPTION_LANGUAGE = "tanglish"
 
 FONT_LATIN = "DejaVu Sans"
+FONT_INTER = "Inter"
 FONT_TAMIL = "Noto Sans Tamil"
+BUNDLED_FONTS_DIR = "assets/fonts"
+INTER_VARIABLE_FILE = "InterVariable.ttf"
+
+CHUNK_WINDOW_SECONDS = 4.0
+CHUNK_OVERLAP_SECONDS = 0.5
+CHUNK_STEP_SECONDS = 3.5
+CHUNK_KEEP_OFFSET_SECONDS = 0.25
+CHUNK_DEDUP_EPS_SECONDS = 0.05
+STUCK_WORD_WARN_SECONDS = 3.0
 
 VOICE_DENOISE_FILTER = (
     "highpass=f=115:p=2,lowpass=f=10000,"
-    "afftdn=nr=18:nf=-28:tn=1,"
-    "agate=threshold=0.015:ratio=2.5:attack=15:release=180:range=0.25"
+    "afftdn=nr=14:nf=-36:tn=1,"
+    "equalizer=f=300:t=q:w=1.0:g=-2.5,"
+    "equalizer=f=3000:t=q:w=1.2:g=2,"
+    "highshelf=f=7500:g=1,"
+    "deesser=i=0.3"
 )
 
 # Strict mobile-safe 9:16 margins (pixels on 1080x1920 canvas)
@@ -178,10 +191,33 @@ def normalize_caption_language(caption_language: str | None) -> str:
     return lang
 
 
-def get_font_for_language(caption_language: str | None = DEFAULT_CAPTION_LANGUAGE) -> str:
-    """Return the appropriate installed font family for the requested caption language."""
+def resolve_caption_font(
+    caption_language: str | None = DEFAULT_CAPTION_LANGUAGE,
+    prefer_bundled: bool = True,
+    fonts_dir: str | Path = BUNDLED_FONTS_DIR,
+) -> tuple[str, str | None]:
+    """Return (font_family, fonts_dir_or_none) supporting bundled Inter with DejaVu Sans fallback.
+
+    Tamil always uses Noto Sans Tamil via system fonts.
+    """
     lang = normalize_caption_language(caption_language)
-    return FONT_TAMIL if lang == "tamil" else FONT_LATIN
+    if lang == "tamil":
+        return FONT_TAMIL, None
+    if prefer_bundled:
+        fdir = Path(fonts_dir)
+        if (fdir / INTER_VARIABLE_FILE).is_file():
+            return FONT_INTER, str(fdir)
+    return FONT_LATIN, None
+
+
+def get_font_for_language(
+    caption_language: str | None = DEFAULT_CAPTION_LANGUAGE,
+    prefer_bundled: bool = False,
+    fonts_dir: str | Path = BUNDLED_FONTS_DIR,
+) -> str:
+    """Return the appropriate font family for the requested caption language."""
+    font_name, _ = resolve_caption_font(caption_language, prefer_bundled=prefer_bundled, fonts_dir=fonts_dir)
+    return font_name
 
 
 def load_glossary_terms(glossary_path: str | Path = DEFAULT_GLOSSARY_PATH) -> list[str]:
@@ -824,6 +860,136 @@ def load_wav_float32(wav_path: str | Path, target_sample_rate: int = 16000) -> A
     return np.ascontiguousarray(np.clip(samples, -1.0, 1.0), dtype=np.float32)
 
 
+def detect_stuck_word_warnings(
+    raw_words: list[dict[str, Any]],
+    max_duration: float = STUCK_WORD_WARN_SECONDS,
+) -> list[dict[str, Any]]:
+    """Flag raw Whisper words spanning longer than max_duration (default > 3.0s) before clamping."""
+    flagged: list[dict[str, Any]] = []
+    for item in raw_words or []:
+        if not isinstance(item, dict):
+            continue
+        start = float(item.get("start", 0.0))
+        end = float(item.get("end", start))
+        dur = end - start
+        if dur > float(max_duration):
+            flagged.append(
+                {
+                    "word": str(item.get("word", "")).strip(),
+                    "start": round(start, 3),
+                    "end": round(end, 3),
+                    "duration": round(dur, 3),
+                }
+            )
+    return flagged
+
+
+def transcribe_audio_chunks(
+    model: Any,
+    audio_array: Any,
+    base_transcribe_kwargs: dict[str, Any],
+    caption_language: str = DEFAULT_CAPTION_LANGUAGE,
+    sample_rate: int = 16000,
+    window_seconds: float = CHUNK_WINDOW_SECONDS,
+    overlap_seconds: float = CHUNK_OVERLAP_SECONDS,
+    keep_offset_seconds: float = CHUNK_KEEP_OFFSET_SECONDS,
+    dedup_eps_seconds: float = CHUNK_DEDUP_EPS_SECONDS,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], str, float]:
+    """Transcribe audio in overlapping 4.0s/0.5s chunks (step=3.5s), never locking language in tanglish mode."""
+    lang = normalize_caption_language(caption_language)
+    sr = max(1, int(sample_rate))
+    total_samples = len(audio_array)
+    total_dur = float(total_samples) / float(sr)
+    win = max(1.0, float(window_seconds))
+    ov = max(0.0, min(win * 0.4, float(overlap_seconds)))
+    step = max(0.5, win - ov)
+
+    segments_out: list[dict[str, Any]] = []
+    flat_words: list[dict[str, Any]] = []
+    raw_word_timings: list[dict[str, Any]] = []
+    last_end = -1.0
+    detected_lang = "unknown"
+    detected_prob = 0.0
+
+    # CRITICAL TANGLISH FIX: never lock language after chunk 0 when caption_language == "tanglish"
+    locked_language: str | None = None
+
+    chunk_idx = 0
+    cur_start = 0.0
+    while cur_start < max(total_dur, 0.01):
+        cur_end = min(total_dur, cur_start + win)
+        s_idx = int(round(cur_start * sr))
+        e_idx = min(total_samples, int(round(cur_end * sr)))
+        if e_idx <= s_idx:
+            break
+        slice_arr = audio_array[s_idx:e_idx]
+        chunk_kwargs = dict(base_transcribe_kwargs)
+        if lang == "tanglish":
+            chunk_kwargs["language"] = None
+        else:
+            chunk_kwargs["language"] = locked_language if locked_language else None
+
+        raw_segments, info = model.transcribe(slice_arr, **chunk_kwargs)
+        info_lang = str(getattr(info, "language", None) or "unknown")
+        info_prob = round(float(getattr(info, "language_probability", 0.0) or 0.0), 4)
+        if chunk_idx == 0:
+            detected_lang = info_lang
+            detected_prob = info_prob
+            if lang != "tanglish" and info_lang != "unknown":
+                locked_language = info_lang
+
+        keep_after = cur_start if chunk_idx == 0 else (cur_start + float(keep_offset_seconds))
+        chunk_words: list[dict[str, Any]] = []
+        for seg in raw_segments:
+            seg_raw_words = getattr(seg, "words", None) or []
+            for w in seg_raw_words:
+                raw_text = str(getattr(w, "word", "")).strip()
+                clean_tok = sanitize_caption_text(raw_text, caption_language=lang)
+                if not clean_tok:
+                    continue
+                raw_ws = cur_start + float(getattr(w, "start", seg.start))
+                raw_we = cur_start + float(getattr(w, "end", seg.end))
+                if raw_ws < keep_after:
+                    continue
+                if flat_words and raw_ws < last_end - float(dedup_eps_seconds):
+                    continue
+                raw_word_timings.append({"word": clean_tok, "start": round(raw_ws, 3), "end": round(raw_we, 3)})
+                ws = round(raw_ws, 3)
+                we = round(min(raw_we, ws + MAX_WORD_DURATION), 3)
+                w_item = {"word": clean_tok, "start": ws, "end": max(ws + 0.04, we)}
+                chunk_words.append(w_item)
+                flat_words.append(w_item)
+                last_end = max(last_end, raw_we)
+
+            if not seg_raw_words:
+                clean_seg = sanitize_caption_text(str(getattr(seg, "text", "")), caption_language=lang)
+                if clean_seg:
+                    ss = cur_start + float(seg.start)
+                    se = cur_start + float(seg.end)
+                    if ss >= keep_after and ss >= last_end - float(dedup_eps_seconds):
+                        segments_out.append(
+                            {"start": round(ss, 3), "end": round(se, 3), "text": clean_seg, "words": []}
+                        )
+                        last_end = max(last_end, se)
+
+        if chunk_words:
+            segments_out.append(
+                {
+                    "start": chunk_words[0]["start"],
+                    "end": chunk_words[-1]["end"],
+                    "text": " ".join(w["word"] for w in chunk_words),
+                    "words": chunk_words,
+                }
+            )
+
+        if cur_end >= total_dur:
+            break
+        cur_start += step
+        chunk_idx += 1
+
+    return segments_out, flat_words, raw_word_timings, detected_lang, detected_prob
+
+
 def generate_captions(
     trimmed_media_path: str | Path,
     out_dir: str | Path,
@@ -841,10 +1007,17 @@ def generate_captions(
     denoise_audio: bool = False,
     wav_input_path: str | Path | None = None,
     beam_size: int = DEFAULT_BEAM_SIZE,
+    whisper_chunks: bool = False,
+    prefer_bundled_font: bool = False,
+    fonts_dir: str | Path = BUNDLED_FONTS_DIR,
 ) -> dict[str, Any]:
     """Run faster-whisper (small, CPU int8, auto-detect, anti-loop kwargs) on silence-cut denoised audio."""
     lang = normalize_caption_language(caption_language)
-    font_name = get_font_for_language(lang)
+    font_name, resolved_fonts_dir = resolve_caption_font(
+        lang,
+        prefer_bundled=prefer_bundled_font,
+        fonts_dir=fonts_dir,
+    )
     versions = get_installed_versions()
     version_tag = f"faster-whisper={versions['faster-whisper']}, av={versions['av']}"
 
@@ -859,10 +1032,12 @@ def generate_captions(
             "words_data": None,
             "phrases": [],
             "suspect_repeats": [],
+            "stuck_word_warnings": [],
             "detected_language": "unknown",
             "language_probability": 0.0,
             "caption_language": lang,
             "font_name": font_name,
+            "fonts_dir": resolved_fonts_dir,
             "caption_line_count": 0,
             "dialogue_count": 0,
             "versions": versions,
@@ -890,10 +1065,12 @@ def generate_captions(
                 "words_data": None,
                 "phrases": [],
                 "suspect_repeats": [],
+                "stuck_word_warnings": [],
                 "detected_language": "unknown",
                 "language_probability": 0.0,
                 "caption_language": lang,
                 "font_name": font_name,
+                "fonts_dir": resolved_fonts_dir,
                 "caption_line_count": 0,
                 "dialogue_count": 0,
                 "versions": versions,
@@ -903,6 +1080,7 @@ def generate_captions(
 
     initial_prompt = load_glossary_prompt(glossary_path) if use_glossary else ""
     cpu_threads = max(1, os.cpu_count() or 2)
+    raw_word_timings: list[dict[str, Any]] = []
     try:
         audio_array = load_wav_float32(wav_path, target_sample_rate=16000)
         init_kwargs = _filter_supported_kwargs(
@@ -924,36 +1102,48 @@ def generate_captions(
                 "initial_prompt": initial_prompt or None,
             },
         )
-        # Pass 1D float32 NumPy array directly to bypass PyAV av.open(..., metadata_errors=...) crashes
-        raw_segments, info = model.transcribe(audio_array, **transcribe_kwargs)
-        detected_language = str(getattr(info, "language", None) or "unknown")
-        language_probability = round(float(getattr(info, "language_probability", 0.0) or 0.0), 4)
-        segments: list[dict[str, Any]] = []
-        flat_words: list[dict[str, Any]] = []
-        for seg in raw_segments:
-            words_list = []
-            for w in (getattr(seg, "words", None) or []):
-                raw_w = sanitize_caption_text(str(getattr(w, "word", "")), caption_language=lang)
-                if not raw_w:
-                    continue
-                ws = round(float(getattr(w, "start", seg.start)), 3)
-                we = round(min(float(getattr(w, "end", seg.end)), ws + MAX_WORD_DURATION), 3)
-                w_item = {"word": raw_w, "start": ws, "end": max(ws + 0.04, we)}
-                words_list.append(w_item)
-                flat_words.append(w_item)
-            seg_dict: dict[str, Any] = {
-                "start": round(float(seg.start), 3),
-                "end": round(float(seg.end), 3),
-                "text": sanitize_caption_text(str(getattr(seg, "text", "")), caption_language=lang),
-                "words": words_list,
-            }
-            nsp = getattr(seg, "no_speech_prob", None)
-            if isinstance(nsp, (int, float)) and not isinstance(nsp, bool):
-                seg_dict["no_speech_prob"] = float(nsp)
-            alp = getattr(seg, "avg_logprob", None)
-            if isinstance(alp, (int, float)) and not isinstance(alp, bool):
-                seg_dict["avg_logprob"] = float(alp)
-            segments.append(seg_dict)
+        if whisper_chunks:
+            segments, flat_words, raw_word_timings, detected_language, language_probability = transcribe_audio_chunks(
+                model=model,
+                audio_array=audio_array,
+                base_transcribe_kwargs=transcribe_kwargs,
+                caption_language=lang,
+                sample_rate=16000,
+            )
+        else:
+            # Pass 1D float32 NumPy array directly to bypass PyAV av.open(..., metadata_errors=...) crashes
+            raw_segments, info = model.transcribe(audio_array, **transcribe_kwargs)
+            detected_language = str(getattr(info, "language", None) or "unknown")
+            language_probability = round(float(getattr(info, "language_probability", 0.0) or 0.0), 4)
+            segments = []
+            flat_words = []
+            for seg in raw_segments:
+                words_list = []
+                for w in (getattr(seg, "words", None) or []):
+                    raw_w = sanitize_caption_text(str(getattr(w, "word", "")), caption_language=lang)
+                    if not raw_w:
+                        continue
+                    raw_ws = float(getattr(w, "start", seg.start))
+                    raw_we = float(getattr(w, "end", seg.end))
+                    raw_word_timings.append({"word": raw_w, "start": round(raw_ws, 3), "end": round(raw_we, 3)})
+                    ws = round(raw_ws, 3)
+                    we = round(min(raw_we, ws + MAX_WORD_DURATION), 3)
+                    w_item = {"word": raw_w, "start": ws, "end": max(ws + 0.04, we)}
+                    words_list.append(w_item)
+                    flat_words.append(w_item)
+                seg_dict: dict[str, Any] = {
+                    "start": round(float(seg.start), 3),
+                    "end": round(float(seg.end), 3),
+                    "text": sanitize_caption_text(str(getattr(seg, "text", "")), caption_language=lang),
+                    "words": words_list,
+                }
+                nsp = getattr(seg, "no_speech_prob", None)
+                if isinstance(nsp, (int, float)) and not isinstance(nsp, bool):
+                    seg_dict["no_speech_prob"] = float(nsp)
+                alp = getattr(seg, "avg_logprob", None)
+                if isinstance(alp, (int, float)) and not isinstance(alp, bool):
+                    seg_dict["avg_logprob"] = float(alp)
+                segments.append(seg_dict)
     except Exception as exc:
         err_detail = f"{str(exc)[:240]} ({version_tag})"
         return {
@@ -964,10 +1154,12 @@ def generate_captions(
             "words_data": None,
             "phrases": [],
             "suspect_repeats": [],
+            "stuck_word_warnings": [],
             "detected_language": "unknown",
             "language_probability": 0.0,
             "caption_language": lang,
             "font_name": font_name,
+            "fonts_dir": resolved_fonts_dir,
             "caption_line_count": 0,
             "dialogue_count": 0,
             "versions": versions,
@@ -977,6 +1169,7 @@ def generate_captions(
             ],
         }
 
+    stuck_word_warnings = detect_stuck_word_warnings(raw_word_timings, max_duration=STUCK_WORD_WARN_SECONDS)
     phrases = group_segments_into_phrases(
         segments,
         max_words=max_words,
@@ -1002,15 +1195,18 @@ def generate_captions(
         "model_size": model_size,
         "beam_size": int(beam_size),
         "cpu_threads": cpu_threads,
+        "whisper_chunks": bool(whisper_chunks),
         "detected_language": detected_language,
         "language_probability": language_probability,
         "caption_language": lang,
         "font_name": font_name,
+        "fonts_dir": resolved_fonts_dir,
         "versions": versions,
         "segments": segments,
         "words": flat_words,
         "phrases": phrases,
         "suspect_repeats": suspect_repeats,
+        "stuck_word_warnings": stuck_word_warnings,
     }
     words_path = save_words_json(words_payload, Path(out_dir) / f"{words_file_stem}_words.json")
     dialogue_count = count_ass_dialogue_lines(ass_path)
@@ -1019,6 +1215,10 @@ def generate_captions(
         warnings.append(f"No speech detected for {stem}; generated empty SRT/ASS captions.")
     if suspect_repeats:
         warnings.append(f"Detected {len(suspect_repeats)} suspect repeated caption segment(s) — logged in report.")
+    if stuck_word_warnings:
+        warnings.append(
+            f"Detected {len(stuck_word_warnings)} raw Whisper word(s) > {STUCK_WORD_WARN_SECONDS:.1f}s (clamped cleanly) — logged in report."
+        )
 
     return {
         "ok": True,
@@ -1028,10 +1228,12 @@ def generate_captions(
         "words_data": words_payload,
         "phrases": phrases,
         "suspect_repeats": suspect_repeats,
+        "stuck_word_warnings": stuck_word_warnings,
         "detected_language": detected_language,
         "language_probability": language_probability,
         "caption_language": lang,
         "font_name": font_name,
+        "fonts_dir": resolved_fonts_dir,
         "caption_line_count": len(phrases),
         "dialogue_count": dialogue_count,
         "versions": versions,

@@ -9,15 +9,16 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-DENOISE_FILTER = (
-    "highpass=f=115:p=2,lowpass=f=10000,"
-    "afftdn=nr=18:nf=-28:tn=1,"
-    "agate=threshold=0.015:ratio=2.5:attack=15:release=180:range=0.25"
-)
+from . import audio_clean
+
+DENOISE_FILTER = audio_clean.build_polish_filter(include_loudnorm=False)
 ADAPTIVE_NOISE_MIN_DB = -38.0
 ADAPTIVE_NOISE_MAX_DB = -22.0
 LONG_PAUSE_BREATH_THRESHOLD_S = 1.0
 MIN_LONG_PAUSE_CUSHION_S = 0.18
+RMS_WINDOW_MS = 10.0
+RMS_FLOOR_PERCENTILE = 10.0
+RMS_QUIET_MARGIN_DB = 12.0
 
 PROFILES: dict[str, dict[str, float]] = {
     "short_form": {
@@ -425,3 +426,189 @@ def detect_silences(
         "removed_duration": edl["removed_duration"],
         "blocked": [],
     }
+
+
+def detect_quiet_silences_rms(
+    samples: Any,
+    sample_rate: int,
+    min_silence: float = 0.80,
+    window_ms: float = RMS_WINDOW_MS,
+    floor_percentile: float = RMS_FLOOR_PERCENTILE,
+    margin_db: float = RMS_QUIET_MARGIN_DB,
+) -> list[tuple[float, float]]:
+    """Detect quiet spans via 10 ms RMS energy (floor = percentile 10, quiet = rms < floor + 12 dB)."""
+    import numpy as np  # type: ignore[import-not-found]
+
+    audio = np.asarray(samples, dtype=np.float32).reshape(-1)
+    sr = max(1, int(sample_rate))
+    if audio.size == 0:
+        return []
+
+    win_len = max(1, int(round(sr * (float(window_ms) / 1000.0))))
+    n_frames = audio.size // win_len
+    if n_frames == 0:
+        return []
+
+    framed = audio[: n_frames * win_len].reshape(n_frames, win_len)
+    rms = np.sqrt(np.mean(framed * framed, axis=1) + 1e-12)
+    rms_db = 20.0 * np.log10(np.maximum(rms, 1e-6))
+    floor_db = float(np.percentile(rms_db, floor_percentile))
+    threshold_db = floor_db + float(margin_db)
+    quiet = rms_db < threshold_db
+
+    frame_dur = float(win_len) / float(sr)
+    silences: list[tuple[float, float]] = []
+    start_idx: int | None = None
+    for idx, is_q in enumerate(quiet):
+        if is_q and start_idx is None:
+            start_idx = idx
+        elif not is_q and start_idx is not None:
+            s = start_idx * frame_dur
+            e = idx * frame_dur
+            if (e - s) >= float(min_silence):
+                silences.append((round(s, 4), round(e, 4)))
+            start_idx = None
+    if start_idx is not None:
+        s = start_idx * frame_dur
+        e = n_frames * frame_dur
+        if (e - s) >= float(min_silence):
+            silences.append((round(s, 4), round(e, 4)))
+    return silences
+
+
+def rms_silences_from_wav(
+    wav_path: str | Path,
+    min_silence: float = 0.80,
+    window_ms: float = RMS_WINDOW_MS,
+    floor_percentile: float = RMS_FLOOR_PERCENTILE,
+    margin_db: float = RMS_QUIET_MARGIN_DB,
+) -> list[tuple[float, float]] | None:
+    """Compute 10 ms RMS silences from a mono PCM WAV, or return None if numpy/WAV unavailable."""
+    try:
+        samples, sr = audio_clean.read_wav_mono_float32(wav_path)
+    except Exception:
+        return None
+    try:
+        return detect_quiet_silences_rms(
+            samples,
+            sample_rate=sr,
+            min_silence=min_silence,
+            window_ms=window_ms,
+            floor_percentile=floor_percentile,
+            margin_db=margin_db,
+        )
+    except Exception:
+        return None
+
+
+def verify_silences_with_rms_and_words(
+    silences: list[tuple[float, float]],
+    rms_silences: list[tuple[float, float]] | None = None,
+    words: list[dict[str, Any]] | None = None,
+    min_silence: float = 0.80,
+    word_margin: float = 0.05,
+) -> list[tuple[float, float]]:
+    """Intersect candidate silences with 10 ms RMS quiet spans and subtract spoken word intervals."""
+    current = merge_intervals(silences)
+    if not current:
+        return []
+
+    if rms_silences is not None:
+        rms_merged = merge_intervals(rms_silences)
+        intersected: list[tuple[float, float]] = []
+        for s1, e1 in current:
+            for s2, e2 in rms_merged:
+                ov_s = max(s1, s2)
+                ov_e = min(e1, e2)
+                if ov_e - ov_s >= float(min_silence):
+                    intersected.append((round(ov_s, 4), round(ov_e, 4)))
+        current = merge_intervals(intersected)
+
+    if words:
+        word_spans = merge_intervals(
+            [
+                (max(0.0, float(w["start"]) - word_margin), float(w["end"]) + word_margin)
+                for w in words
+                if isinstance(w, dict) and "start" in w and "end" in w
+            ]
+        )
+        subtracted: list[tuple[float, float]] = []
+        for s, e in current:
+            pieces = [(s, e)]
+            for ws, we in word_spans:
+                next_pieces: list[tuple[float, float]] = []
+                for ps, pe in pieces:
+                    if we <= ps or ws >= pe:
+                        next_pieces.append((ps, pe))
+                    else:
+                        if ws > ps:
+                            next_pieces.append((ps, ws))
+                        if we < pe:
+                            next_pieces.append((we, pe))
+                pieces = next_pieces
+            for ps, pe in pieces:
+                if (pe - ps) >= float(min_silence):
+                    subtracted.append((round(ps, 4), round(pe, 4)))
+        current = merge_intervals(subtracted)
+
+    return current
+
+
+def detect_retakes(
+    words_or_phrases: list[dict[str, Any]] | None,
+    window_seconds: float = 8.0,
+    ngram_size: int = 3,
+) -> list[dict[str, Any]]:
+    """Report-only retake diagnostic: flag repeated 3-word phrases occurring within window_seconds."""
+    tokens: list[tuple[str, float, float]] = []
+    for item in words_or_phrases or []:
+        if not isinstance(item, dict):
+            continue
+        if "word" in item:
+            raw_tok = re.sub(r"[^a-z0-9\u0b80-\u0bff]+", "", str(item["word"]).lower())
+            if raw_tok:
+                s = float(item.get("start", 0.0))
+                e = float(item.get("end", s))
+                tokens.append((raw_tok, s, e))
+        elif "text" in item:
+            parts = [
+                re.sub(r"[^a-z0-9\u0b80-\u0bff]+", "", p.lower())
+                for p in str(item["text"]).split()
+            ]
+            parts = [p for p in parts if p]
+            if not parts:
+                continue
+            ps = float(item.get("start", 0.0))
+            pe = max(ps, float(item.get("end", ps)))
+            step = (pe - ps) / float(len(parts))
+            for idx, p in enumerate(parts):
+                tokens.append((p, ps + idx * step, ps + (idx + 1) * step))
+
+    n = max(2, int(ngram_size))
+    if len(tokens) < n * 2:
+        return []
+
+    seen: dict[tuple[str, ...], tuple[float, float]] = {}
+    retakes: list[dict[str, Any]] = []
+    last_repeat_end = -1.0
+    for i in range(len(tokens) - n + 1):
+        gram = tuple(tokens[i + k][0] for k in range(n))
+        g_start = tokens[i][1]
+        g_end = tokens[i + n - 1][2]
+        if gram in seen:
+            prev_start, prev_end = seen[gram]
+            gap = g_start - prev_start
+            if 0.05 < gap <= float(window_seconds) and g_start >= last_repeat_end - 0.01:
+                retakes.append(
+                    {
+                        "phrase": " ".join(gram),
+                        "first_start": round(prev_start, 3),
+                        "first_end": round(prev_end, 3),
+                        "repeat_start": round(g_start, 3),
+                        "repeat_end": round(g_end, 3),
+                        "gap_seconds": round(gap, 3),
+                    }
+                )
+                last_repeat_end = g_end
+        seen[gram] = (g_start, g_end)
+    return retakes

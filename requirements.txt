@@ -1,4 +1,7 @@
 gdown
 faster-whisper
 numpy
+scipy
+pillow
+opencv-python-headless>=4.8,<5
 av>=11,<19

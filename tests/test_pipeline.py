@@ -11,15 +11,9 @@ from pathlib import Path
 from unittest import mock
 
 import run_batch
-from pipeline import broll, captions, director, ingest, qc, render, silence_cut, styles, visual_generator
+from pipeline import audio_clean, bgm, broll, captions, director, faces, ingest, qc, render, silence_cut, styles, visual_generator
 
-EXPECTED_UNIVERSAL_AF = (
-    "highpass=f=115:p=2,lowpass=f=10000,"
-    "afftdn=nr=18:nf=-28:tn=1,"
-    "agate=threshold=0.015:ratio=2.5:attack=15:release=180:range=0.25,"
-    "acompressor=threshold=-20dB:ratio=2.2:attack=12:release=150:makeup=1.5,"
-    "loudnorm=I=-14:TP=-1.5:LRA=11"
-)
+EXPECTED_UNIVERSAL_AF = audio_clean.LIGHT_POLISH_FILTER
 
 
 class TestIngest(unittest.TestCase):
@@ -391,11 +385,11 @@ class TestCaptions(unittest.TestCase):
         self.assertIn("Style: MobileSafe,Noto Sans Tamil,", ass_ta)
         self.assertIn(r"மார்க்கெட் ஓபன்\Nபாருங்க", ass_ta)
 
-        # Denoised wav extraction command includes upgraded rumble/mumble cleanup
+        # Denoised wav extraction command includes Phase 1 rumble/EQ/de-esser cleanup
         wav_cmd = " ".join(captions.build_extract_audio_cmd("in.mp4", "out.wav", denoise=True))
         self.assertIn("highpass=f=115:p=2", wav_cmd)
-        self.assertIn("afftdn=nr=18:nf=-28:tn=1", wav_cmd)
-        self.assertIn("agate=", wav_cmd)
+        self.assertIn("afftdn=nr=14:nf=-36:tn=1", wav_cmd)
+        self.assertIn("deesser=i=0.3", wav_cmd)
         self.assertIn("16000", wav_cmd)
 
     def test_missing_faster_whisper_returns_blocked(self) -> None:
@@ -953,8 +947,8 @@ class TestRootCauseRegressions(unittest.TestCase):
     def test_silence_cut_adaptive_threshold_and_removed_duration(self) -> None:
         denoise_cmd = " ".join(silence_cut.build_denoise_wav_cmd("raw.mp4", "clean.wav"))
         self.assertIn("highpass=f=115:p=2", denoise_cmd)
-        self.assertIn("afftdn=nr=18:nf=-28:tn=1", denoise_cmd)
-        self.assertIn("agate=", denoise_cmd)
+        self.assertIn("afftdn=nr=14:nf=-36:tn=1", denoise_cmd)
+        self.assertIn("deesser=i=0.3", denoise_cmd)
         self.assertEqual(silence_cut.compute_adaptive_noise_db(-32.0, -16.0), -28.0)
         self.assertEqual(silence_cut.compute_adaptive_noise_db(-32.0, -5.0), -22.0)   # clamped max
         self.assertEqual(silence_cut.compute_adaptive_noise_db(-42.0, None), -38.0)   # clamped min
@@ -981,9 +975,11 @@ class TestRootCauseRegressions(unittest.TestCase):
     def test_committed_sfx_wavs_valid_and_loaded(self) -> None:
         import wave
 
+        expected_sfx = {"whoosh", "pop", "riser", "click", "stamp", "tick"}
         sfx_map = render.find_sfx_map("assets/sfx")
-        self.assertEqual(set(sfx_map.keys()), {"whoosh", "pop", "riser"})
-        for name in ("whoosh", "pop", "riser"):
+        self.assertEqual(set(sfx_map.keys()), expected_sfx)
+        self.assertTrue((Path("assets/sfx") / "CREDITS.md").is_file())
+        for name in expected_sfx:
             path = sfx_map[name]
             self.assertEqual(path.suffix.lower(), ".wav")
             self.assertGreater(path.stat().st_size, 1000)
@@ -1227,10 +1223,12 @@ class TestCoreFourFixes(unittest.TestCase):
         joined = " ".join(cmd)
         self.assertIn("afade=t=in:st=0:d=0.0250", joined)
         self.assertIn("afade=t=out:st=2.4750:d=0.0250", joined)
+        self.assertIn("-ar 48000", joined)
         self.assertIn("highpass=f=115:p=2", joined)
-        self.assertIn("afftdn=nr=18:nf=-28:tn=1", joined)
-        self.assertIn("agate=threshold=0.015:ratio=2.5:attack=15:release=180:range=0.25", joined)
-        self.assertIn("acompressor=threshold=-20dB:ratio=2.2:attack=12:release=150:makeup=1.5", joined)
+        self.assertIn("afftdn=nr=14:nf=-36:tn=1", joined)
+        self.assertIn("deesser=i=0.3", joined)
+        self.assertIn("acompressor=threshold=-20dB:ratio=2.5:attack=5:release=120:makeup=2", joined)
+        self.assertIn("alimiter=limit=0.89", joined)
 
     def test_fast_non_zoompan_punch_in_and_ci_preset(self) -> None:
         slices = render.split_timeline_for_zooms(10.0, [{"start": 3.0, "end": 5.0, "scale": 1.12}, {"start": 7.0, "end": 8.0, "scale": 1.01}])
@@ -1241,6 +1239,7 @@ class TestCoreFourFixes(unittest.TestCase):
         self.assertIn("crop=w=trunc(iw/1.120/2)*2", zcmd)
         self.assertIn("scale=1080:1920:flags=fast_bilinear", zcmd)
         self.assertIn("-fps_mode cfr -r 30", zcmd)
+        self.assertIn("-ar 48000", zcmd)
         self.assertIn("afade=t=in:st=0:d=0.0250", zcmd)
 
         with mock.patch.dict("os.environ", {"CI": "true"}):
@@ -1250,11 +1249,278 @@ class TestCoreFourFixes(unittest.TestCase):
         with mock.patch("pipeline.render._get_ffmpeg_supported_filters", return_value={"highpass", "lowpass", "loudnorm"}):
             fallback_af = render.resolve_compatible_audio_filter(render.UNIVERSAL_AUDIO_FILTER, ffmpeg_bin="fake_ff")
         self.assertNotIn("afftdn", fallback_af)
-        self.assertNotIn("agate", fallback_af)
+        self.assertNotIn("deesser", fallback_af)
+        self.assertNotIn("equalizer", fallback_af)
+        self.assertNotIn("alimiter", fallback_af)
         self.assertIn("highpass=f=115:p=2", fallback_af)
 
         tline = run_batch.format_timing_line({"silence": 1.2, "captions": 20.5, "director": 2.3, "render": 18.0, "qc": 3.1, "total": 45.1})
         self.assertEqual(tline, "[timing] silence=1.2s captions=20.5s director=2.3s render=18.0s qc=3.1s total=45.1s")
+
+
+class TestPhase1ReelKit(unittest.TestCase):
+    def test_bundled_ofl_fonts_and_dejavu_fallback(self) -> None:
+        fonts_dir = Path("assets/fonts")
+        for fname in (
+            "InterVariable.ttf",
+            "InterVariable-Italic.ttf",
+            "JetBrainsMono-Variable.ttf",
+            "Inter-LICENSE.txt",
+            "JetBrainsMono-OFL.txt",
+        ):
+            p = fonts_dir / fname
+            self.assertTrue(p.is_file(), f"Missing bundled font/license: {p}")
+            self.assertGreater(p.stat().st_size, 1000)
+
+        fam, fdir = captions.resolve_caption_font("tanglish", prefer_bundled=True, fonts_dir=fonts_dir)
+        self.assertEqual(fam, "Inter")
+        self.assertEqual(Path(fdir or ""), fonts_dir)
+
+        ta_fam, ta_dir = captions.resolve_caption_font("tamil", prefer_bundled=True, fonts_dir=fonts_dir)
+        self.assertEqual(ta_fam, "Noto Sans Tamil")
+        self.assertIsNone(ta_dir)
+
+        with tempfile.TemporaryDirectory() as empty_dir:
+            fb_fam, fb_dir = captions.resolve_caption_font("english", prefer_bundled=True, fonts_dir=empty_dir)
+            self.assertEqual(fb_fam, "DejaVu Sans")
+            self.assertIsNone(fb_dir)
+
+    def test_audio_clean_light_strong_and_ab_wav(self) -> None:
+        import struct
+        import wave
+
+        light = audio_clean.LIGHT_POLISH_FILTER
+        for token in (
+            "highpass=f=115:p=2",
+            "afftdn=nr=14:nf=-36:tn=1",
+            "equalizer=f=300:t=q:w=1.0:g=-2.5",
+            "equalizer=f=3000:t=q:w=1.2:g=2",
+            "highshelf=f=7500:g=1",
+            "deesser=i=0.3",
+            "acompressor=threshold=-20dB:ratio=2.5:attack=5:release=120:makeup=2",
+            "alimiter=limit=0.89",
+            "loudnorm=I=-14:TP=-1.5:LRA=11",
+        ):
+            self.assertIn(token, light)
+
+        # Fallback cleanly when scipy/numpy missing in sandbox VM
+        with mock.patch.dict("sys.modules", {"scipy": None, "scipy.signal": None}):
+            res = audio_clean.clean_wav_strong("in.wav", "out.wav")
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["mode_used"], "light")
+
+        # Verify A/B snippet WAV helper using real stdlib 48kHz mono PCM WAVs
+        with tempfile.TemporaryDirectory() as td:
+            orig = Path(td) / "orig.wav"
+            clean = Path(td) / "clean.wav"
+            ab = Path(td) / "ab.wav"
+            sr = 48000
+            frames = struct.pack("<h", 1200) * (sr * 1)
+            for p in (orig, clean):
+                with wave.open(str(p), "wb") as wf:
+                    wf.setnchannels(1)
+                    wf.setsampwidth(2)
+                    wf.setframerate(sr)
+                    wf.writeframes(frames)
+            audio_clean.create_ab_comparison_wav(orig, clean, ab, snippet_seconds=0.5, gap_seconds=0.2)
+            with wave.open(str(ab), "rb") as wf:
+                self.assertEqual(wf.getframerate(), sr)
+                self.assertEqual(wf.getnchannels(), 1)
+                self.assertAlmostEqual(wf.getnframes() / sr, 1.2, places=2)
+
+    def test_audio_clean_spectral_gate_with_mocked_numpy_scipy(self) -> None:
+        # Exercise compute_spectral_gate_mask floor & smoothing contract with real numpy if installed, else skip check safely
+        try:
+            import numpy as np  # type: ignore[import-not-found]
+        except ImportError:
+            # Verify strong filter mux command and graceful fallback instead
+            mux = " ".join(audio_clean.build_replace_audio_polish_cmd("v.mp4", "g.wav", "out.mp4"))
+            self.assertIn("-ar 48000", mux)
+            self.assertIn("deesser=i=0.3", mux)
+            return
+        mag = np.vstack([np.concatenate([np.full(10, 0.01), np.full(10, 0.5)]) for _ in range(8)]).astype(np.float32)
+        mask = audio_clean.compute_spectral_gate_mask(mag, room_tone_floor=0.06, smooth_decay=0.72)
+        self.assertGreaterEqual(float(mask.min()), 0.06 - 1e-5)
+        self.assertLessEqual(float(mask.max()), 1.0 + 1e-5)
+
+    def test_silence_cut_rms_verification_and_retake_flagger(self) -> None:
+        # Word-interval protection prevents clipping soft spoken words
+        verified = silence_cut.verify_silences_with_rms_and_words(
+            silences=[(1.0, 3.5), (5.0, 7.0)],
+            rms_silences=[(1.1, 3.4), (5.0, 7.0)],
+            words=[{"word": "sweep", "start": 2.1, "end": 2.5}],
+            min_silence=0.80,
+        )
+        # (1.1, 3.4) minus [2.05, 2.55] yields (1.1, 2.05)=0.95s and (2.55, 3.4)=0.85s
+        self.assertEqual(verified, [(1.1, 2.05), (2.55, 3.4), (5.0, 7.0)])
+
+        # Relaxed lesson 0.80/0.18 still preserved
+        keeps = silence_cut.silences_to_keep_intervals([(2.0, 3.5)], total_duration=6.0, pad=0.18)
+        self.assertEqual(keeps, [(0.0, 2.18), (3.32, 6.0)])
+
+        # Report-only retake diagnostic flags repeated 3-word phrases within 8.0s
+        words = [
+            {"word": "wait", "start": 0.5, "end": 0.7},
+            {"word": "for", "start": 0.7, "end": 0.9},
+            {"word": "sweep", "start": 0.9, "end": 1.2},
+            {"word": "wait", "start": 3.0, "end": 3.2},
+            {"word": "for", "start": 3.2, "end": 3.4},
+            {"word": "sweep", "start": 3.4, "end": 3.7},
+            {"word": "wait", "start": 15.0, "end": 15.2},
+            {"word": "for", "start": 15.2, "end": 15.4},
+            {"word": "sweep", "start": 15.4, "end": 15.7},
+        ]
+        retakes = silence_cut.detect_retakes(words, window_seconds=8.0, ngram_size=3)
+        self.assertEqual(len(retakes), 1)
+        self.assertEqual(retakes[0]["phrase"], "wait for sweep")
+
+    def test_whisper_chunks_tanglish_never_locks_language_and_stuck_word_warn(self) -> None:
+        from types import SimpleNamespace
+
+        calls: list[dict[str, object]] = []
+
+        class FakeModel:
+            def transcribe(self, arr, **kwargs):
+                calls.append({"len": len(arr), "language": kwargs.get("language")})
+                if len(calls) == 1:
+                    words = [
+                        SimpleNamespace(word="market", start=0.2, end=0.5),
+                        SimpleNamespace(word="open", start=3.4, end=3.8),
+                    ]
+                    return [SimpleNamespace(start=0.2, end=3.8, text="market open", words=words)], SimpleNamespace(language="en", language_probability=0.8)
+                words = [
+                    SimpleNamespace(word="open", start=0.1, end=0.4),   # before +0.25s keep edge -> dropped
+                    SimpleNamespace(word="paarunga", start=0.35, end=3.6),  # > 3.0s raw word -> flagged
+                ]
+                return [SimpleNamespace(start=0.1, end=3.6, text="open paarunga", words=words)], SimpleNamespace(language="ta", language_probability=0.7)
+
+        fake_audio = [0.0] * (16000 * 7)  # 7.0s audio -> chunks [0..4] and [3.5..7]
+        _, flat_words, raw_timings, det_lang, _ = captions.transcribe_audio_chunks(
+            FakeModel(),
+            fake_audio,
+            {"beam_size": 2, "word_timestamps": True},
+            caption_language="tanglish",
+            sample_rate=16000,
+        )
+        self.assertEqual(len(calls), 2)
+        self.assertIsNone(calls[0]["language"])
+        self.assertIsNone(calls[1]["language"])  # NEVER lock after chunk 0 in tanglish mode!
+        self.assertEqual([w["word"] for w in flat_words], ["market", "open", "paarunga"])
+        self.assertEqual(det_lang, "en")
+
+        stuck = captions.detect_stuck_word_warnings(raw_timings, max_duration=3.0)
+        self.assertEqual(len(stuck), 1)
+        self.assertEqual(stuck[0]["word"], "paarunga")
+        self.assertGreater(stuck[0]["duration"], 3.0)
+
+    def test_faces_outlier_rejection_hair_safe_crop_and_missing_cv2(self) -> None:
+        raw = [
+            faces.pad_face_box(200, 260, 140, 140, 540, 960),
+            faces.pad_face_box(205, 255, 142, 142, 540, 960),
+            faces.pad_face_box(198, 262, 138, 138, 540, 960),
+            faces.pad_face_box(10, 800, 80, 80, 540, 960),  # outlier far from median
+        ]
+        agg = faces.aggregate_face_boxes(raw, tolerance=0.2)
+        self.assertTrue(agg["ok"])
+        self.assertEqual(agg["hits"], 4)
+        self.assertEqual(agg["kept_hits"], 3)
+
+        # Hair-safe crop protects headroom above top of face box
+        cw, ch, cx, cy = faces.compute_hair_safe_crop_pixels(1080, 1920, scale=1.15, face_box=agg["face_box"])
+        self.assertEqual(cw % 2, 0)
+        self.assertEqual(ch % 2, 0)
+        self.assertGreaterEqual(cx, 0)
+        self.assertGreaterEqual(cy, 0)
+        face_top_px = agg["face_box"]["y"] * 1920
+        self.assertGreaterEqual(face_top_px - cy, ch * faces.HAIR_MIN - 2.0)
+
+        zoom_vf = render.build_static_crop_scale_filter(1.12, 1080, 1920, face_box=agg["face_box"])
+        self.assertIn("x=(iw-ow)*", zoom_vf)
+        self.assertIn("y=(ih-oh)*", zoom_vf)
+
+        with mock.patch.dict("sys.modules", {"cv2": None}):
+            miss = faces.detect_speaker_face("missing.mp4")
+        self.assertFalse(miss["ok"])
+        self.assertEqual(miss["center"], faces.DEFAULT_FACE_CENTER)
+
+    def test_bgm_sidechain_and_normalize_zero(self) -> None:
+        cmd_sc = " ".join(render.build_music_mix_cmd("v.mp4", "b.wav", "out.mp4", music_volume_db=-18.0, use_sidechain=True))
+        self.assertIn("sidechaincompress", cmd_sc)
+        self.assertIn("amix=inputs=2", cmd_sc)
+        self.assertIn("normalize=0", cmd_sc)
+        self.assertIn("-ar 48000", cmd_sc)
+
+        cmd_fb = " ".join(render.build_music_mix_cmd("v.mp4", "b.wav", "out.mp4", music_volume_db=-18.0, use_sidechain=False))
+        self.assertNotIn("sidechaincompress", cmd_fb)
+        self.assertIn("normalize=0", cmd_fb)
+
+        with mock.patch.dict("sys.modules", {"numpy": None}):
+            bgm_miss = bgm.generate_bgm_wav("tmp/bgm.wav", duration=4.0, bpm=92.0)
+        self.assertFalse(bgm_miss["ok"])
+
+        try:
+            import numpy as np  # type: ignore[import-not-found]
+        except ImportError:
+            return
+        a = bgm.synthesize_bgm_samples(duration=4.0, bpm=92.0, seed=7)
+        b = bgm.synthesize_bgm_samples(duration=4.0, bpm=92.0, seed=7)
+        self.assertEqual(a.shape, (48000 * 4,))
+        self.assertTrue(np.allclose(a, b))
+
+    def test_qc_loudnorm_48k_ig_safe_zones_and_check_summary(self) -> None:
+        sample_stderr = '''[Parsed_loudnorm_0 @ 0x1]
+{
+    "input_i" : "-14.12",
+    "input_tp" : "-1.85",
+    "input_lra" : "8.40",
+    "input_thresh" : "-24.50"
+}'''
+        ln = qc.parse_loudnorm_json(sample_stderr)
+        self.assertIsNotNone(ln)
+        assert ln is not None
+        self.assertAlmostEqual(ln["input_i"], -14.12, places=2)
+        self.assertAlmostEqual(ln["input_tp"], -1.85, places=2)
+
+        preflight = qc.evaluate_caption_and_sfx_preflight(
+            phrases=[
+                {"start": 0.0, "end": 1.2, "text": "Market open"},
+                {"start": 1.3, "end": 2.1, "text": "Liquidity sweep"},
+            ],
+            caption_language="tanglish",
+            edit_plan={"zooms": [{"start": 1.2, "end": 3.0}], "sfx_cues": [{"time": 1.25, "type": "whoosh"}]},
+        )
+        meta = {
+            "video_codec": "h264", "audio_codec": "aac", "audio_sample_rate": 48000,
+            "width": 1080, "height": 1920, "fps": 30.0, "duration": 10.0, "has_audio": True,
+        }
+        overall, checks = qc.evaluate_qc_checks(
+            "reel_9x16", meta, [], [], {"max_volume": -1.8},
+            expected_audio=True, loudnorm_stats=ln, expected_duration=10.1, preflight_checks=preflight,
+        )
+        self.assertEqual(overall, "PASS")
+        self.assertEqual(qc.SAFE_TOP, 270)
+        self.assertEqual(qc.GUIDE_Y, 1480)
+        self.assertEqual(qc.ICONS_X, 920)
+        self.assertEqual(qc.ICONS_Y, 1220)
+        summary = qc.format_check_summary([{"checks": checks}])
+        self.assertRegex(summary, r"^CHECK \d+ pass, 0 warn, 0 fail$")
+
+        # Fail on 44100 Hz audio & Tamil leak in tanglish mode
+        bad_meta = {**meta, "audio_sample_rate": 44100}
+        bad_pf = qc.evaluate_caption_and_sfx_preflight(
+            phrases=[{"start": 0.0, "end": 0.3, "text": "தமிழ்"}],
+            caption_language="tanglish",
+        )
+        bad_overall, bad_checks = qc.evaluate_qc_checks(
+            "reel_9x16", bad_meta, [], [], {"max_volume": -1.5}, preflight_checks=bad_pf
+        )
+        self.assertEqual(bad_overall, "FAIL")
+        self.assertIn("warn", qc.format_check_summary([{"checks": bad_checks}]))
+
+    def test_workflow_phase1_inputs(self) -> None:
+        wf = Path(".github/workflows/edit_batch.yml").read_text(encoding="utf-8")
+        for flag in ("audio_clean_mode:", "music_bed:", "whisper_chunks:", "--audio-clean-mode", "--music-bed", "--whisper-chunks"):
+            self.assertIn(flag, wf)
 
 
 if __name__ == "__main__":

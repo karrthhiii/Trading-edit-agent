@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from pipeline import broll, captions, director, ingest, qc, render, silence_cut, styles, visual_generator
+from pipeline import audio_clean, bgm, broll, captions, director, faces, ingest, qc, render, silence_cut, styles, visual_generator
 
 DEFAULT_DISCLAIMER = "Educational commentary only. Not financial advice."
 FORMAT_CHOICES = ("reel_9x16", "yt_short", "yt_talk", "all")
@@ -105,6 +105,11 @@ def write_report(
     caption_versions: dict[str, str] | None = None,
     suspect_repeats: list[dict[str, Any]] | None = None,
     timings: dict[str, float] | None = None,
+    audio_clean_mode: str = audio_clean.DEFAULT_AUDIO_CLEAN_MODE,
+    retake_flags: list[dict[str, Any]] | None = None,
+    stuck_word_warnings: list[dict[str, Any]] | None = None,
+    face_note: str = "",
+    ab_audio_path: str = "",
 ) -> None:
     report_path.parent.mkdir(parents=True, exist_ok=True)
     status = "DRY_RUN" if dry_run else ("BLOCKED" if blocked else "OK")
@@ -120,12 +125,15 @@ def write_report(
         f"- **Caption Language:** `{caption_language}` (font: `{caption_font}`)",
         f"- **Detected Speech Language:** `{detected_language}` (prob={language_probability:.2f})",
         f"- **Caption Line Count:** `{caption_line_count}` phrases / `{dialogue_count}` ASS dialogue events",
+        f"- **Audio Clean Mode:** `{audio_clean_mode}` (48 kHz AAC)",
+        f"- **Face Tracking:** {face_note or 'Not run (dry-run or skipped)'}",
         f"- **Run Mode:** {'dry-run' if dry_run else 'render'}",
         f"- **Status:** `{status}`",
         f"- **Timestamp:** {now}",
         f"- **Source:** `{source_desc}`",
         f"- **SFX Mixing:** {sfx_note or 'Skipped'}",
         f"- **Background Music:** {music_note or 'Skipped'}",
+        *([f"- **A/B Audio Snippet:** `{ab_audio_path}`"] if ab_audio_path else []),
         "",
         "## Timing",
         f"- `{format_timing_line(timings or {})}`" if timings else "- Not measured (dry-run).",
@@ -192,6 +200,18 @@ def write_report(
         for rep in suspect_repeats:
             lines.append(
                 f"  - `\"{rep['text']}\"` at `{rep['prev_start']}s` and `{rep['start']}s` (gap=`{rep['gap']}s`)"
+            )
+    if stuck_word_warnings:
+        lines.append(f"- **Stuck Raw Words > 3.0s ({len(stuck_word_warnings)}):**")
+        for sw in stuck_word_warnings:
+            lines.append(
+                f"  - `\"{sw['word']}\"` at `{sw['start']}s–{sw['end']}s` (`{sw['duration']}s`, clamped)"
+            )
+    if retake_flags:
+        lines.append(f"- **Retake Diagnostics — Repeated 3-Word Phrases <= 8.0s ({len(retake_flags)}):**")
+        for rf in retake_flags:
+            lines.append(
+                f"  - `\"{rf['phrase']}\"` at `{rf['first_start']}s` and `{rf['repeat_start']}s` (gap=`{rf['gap_seconds']}s`)"
             )
 
     lines.extend(["", "## B-Roll & AI Visual Assets"])
@@ -336,6 +356,12 @@ def run_batch(
     formats: str = DEFAULT_FORMATS_ARG,
     caption_language: str = captions.DEFAULT_CAPTION_LANGUAGE,
     use_spec_broll: bool = False,
+    audio_clean_mode: str = audio_clean.DEFAULT_AUDIO_CLEAN_MODE,
+    ab_audio: bool = False,
+    detect_retakes: bool = False,
+    whisper_chunks: bool = False,
+    music_bed: str = "off",
+    bpm: float = bgm.DEFAULT_BPM,
     out_dir: str | Path = "out",
     tmp_dir: str | Path = "tmp",
     status_path: str | Path = "STATUS.md",
@@ -352,7 +378,11 @@ def run_batch(
     style_name = style_cfg["name"]
 
     cap_lang = captions.normalize_caption_language(caption_language)
-    cap_font = captions.get_font_for_language(cap_lang)
+    cap_font, cap_fonts_dir = captions.resolve_caption_font(cap_lang, prefer_bundled=True)
+    clean_mode = audio_clean.normalize_audio_clean_mode(audio_clean_mode)
+    music_bed_mode = (music_bed or "off").strip().lower()
+    if music_bed_mode not in {"off", "on"}:
+        raise ValueError(f"Unsupported music_bed '{music_bed_mode}'. Expected 'on' or 'off'.")
 
     title = str(spec.get("title", episode_id))
     force_disclaimer = bool(spec.get("force_disclaimer", False))
@@ -384,14 +414,16 @@ def run_batch(
     music_track = styles.find_music_track(style_name)
     if music_track:
         music_note = f"`{music_track.as_posix()}` (sidechain ducked at -22dB)"
+    elif music_bed_mode == "on":
+        music_note = f"Procedural NumPy BGM ({bpm:g} BPM, sidechain ducked at -18dB)"
     else:
-        music_note = f"Skipped — no MP3/WAV found in `{style_cfg['music_dir']}/`"
+        music_note = f"Skipped — no MP3/WAV found in `{style_cfg['music_dir']}/` (pass --music-bed on for procedural)"
 
     sfx_map = render.find_sfx_map()
     if sfx_map:
         sfx_note = f"Available: {', '.join(sorted(sfx_map))} (-14dB via adelay)"
     else:
-        sfx_note = f"Skipped — no whoosh/pop/riser MP3/WAV found in `{render.DEFAULT_SFX_DIR}/`"
+        sfx_note = f"Skipped — no SFX MP3/WAV found in `{render.DEFAULT_SFX_DIR}/`"
 
     out_root = Path(out_dir)
     ep_out_dir = out_root / episode_id
@@ -411,6 +443,10 @@ def run_batch(
     broll_assets: list[dict[str, Any]] = []
     qc_results: list[dict[str, Any]] = []
     silence_stats: list[dict[str, Any]] = []
+    retake_flags: list[dict[str, Any]] = []
+    stuck_word_warnings: list[dict[str, Any]] = []
+    face_note = ""
+    ab_audio_path = ""
     probe_meta: dict[str, Any] | None = None
     detected_language = "unknown"
     language_probability = 0.0
@@ -478,6 +514,7 @@ def run_batch(
             caption_line_count=caption_line_count, dialogue_count=dialogue_count,
             words_json_path=words_json_path, edit_plan_summary=edit_plan_summary,
             formats_label=formats_label, silence_stats=silence_stats,
+            audio_clean_mode=clean_mode,
         )
         write_status(
             Path(status_path), episode_id, mode, True, outputs, qc_results,
@@ -605,6 +642,37 @@ def run_batch(
                     outputs.append({"format": fmt, "path": "", "status": "blocked"})
                     print(f"[silence] profile={profile_name} FAILED: {sc_res['blocked'][0]['reason']}")
                     continue
+                # Cross-verify against 10 ms RMS quiet frames when numpy + denoised WAV are available
+                if Path(silence_media).suffix.lower() == ".wav":
+                    rms_sils = silence_cut.rms_silences_from_wav(
+                        silence_media,
+                        min_silence=float(silence_override["min_silence"]),
+                    )
+                    if rms_sils is not None:
+                        verified_sils = silence_cut.verify_silences_with_rms_and_words(
+                            sc_res["silences"],
+                            rms_silences=rms_sils,
+                            min_silence=float(silence_override["min_silence"]),
+                        )
+                        if verified_sils != sc_res["silences"]:
+                            sc_res["silences"] = verified_sils
+                            sc_res["keep_intervals"] = silence_cut.silences_to_keep_intervals(
+                                verified_sils,
+                                total_duration=duration,
+                                pad=float(silence_override["pad"]),
+                            )
+                            sc_res["edl"] = silence_cut.build_edl_dict(
+                                episode_id=episode_id,
+                                source_path=str(silence_media),
+                                total_duration=duration,
+                                profile_name=profile_name,
+                                silences=verified_sils,
+                                keep_intervals=sc_res["keep_intervals"],
+                                profile_override=dict(sc_res["edl"]["profile_settings"]),
+                                mean_volume_db=sc_res.get("mean_volume_db"),
+                                adaptive_retry=bool(sc_res.get("adaptive_retry")),
+                            )
+                            sc_res["removed_duration"] = sc_res["edl"]["removed_duration"]
                 edl_cache[profile_name] = sc_res
                 silence_stats.append({
                     "profile": profile_name,
@@ -672,6 +740,40 @@ def run_batch(
             outputs.append({"format": fmt, "path": str(out_file), "status": "blocked"})
             continue
 
+        # Optional strong STFT spectral gate (48 kHz NumPy/SciPy) + optional A/B comparison WAV
+        if has_audio and clean_mode == "strong":
+            strong_target = Path(tmp_dir) / "segments" / fmt / "base_strong.mp4"
+            st_res = audio_clean.clean_media_audio_strong(base_target, strong_target, tmp_dir=tmp_dir)
+            if st_res["ok"]:
+                shutil.copy2(strong_target, base_target)
+                print(f"[audio_clean] mode=strong applied on {fmt}")
+                if ab_audio and st_res.get("raw_wav") and st_res.get("gated_wav"):
+                    try:
+                        ab_out = ep_out_dir / f"{episode_id}_ab_audio.wav"
+                        audio_clean.create_ab_comparison_wav(st_res["raw_wav"], st_res["gated_wav"], ab_out)
+                        ab_audio_path = str(ab_out)
+                    except Exception as exc:
+                        warnings.append(f"A/B audio snippet skipped: {str(exc)[:120]}")
+            elif st_res.get("warning"):
+                warnings.append(st_res["warning"])
+                print(f"[audio_clean] {st_res['warning']}")
+        elif has_audio and ab_audio and silence_media != source_media:
+            try:
+                raw_ab = Path(tmp_dir) / "audio" / f"{episode_id}_orig_48k.wav"
+                clean_ab = Path(tmp_dir) / "audio" / f"{episode_id}_clean_48k.wav"
+                ff = shutil.which("ffmpeg")
+                if ff:
+                    subprocess_ok = True
+                    import subprocess as _sp
+                    _sp.run(audio_clean.build_extract_48k_wav_cmd(source_media, raw_ab, ffmpeg_bin=ff), capture_output=True, timeout=120)
+                    _sp.run(audio_clean.build_extract_48k_wav_cmd(base_target, clean_ab, ffmpeg_bin=ff), capture_output=True, timeout=120)
+                    if subprocess_ok and raw_ab.is_file() and clean_ab.is_file():
+                        ab_out = ep_out_dir / f"{episode_id}_ab_audio.wav"
+                        audio_clean.create_ab_comparison_wav(raw_ab, clean_ab, ab_out)
+                        ab_audio_path = str(ab_out)
+            except Exception as exc:
+                warnings.append(f"A/B audio snippet skipped: {str(exc)[:120]}")
+
         # Strictly transcribe base_target (already silence-cut & denoised 0.0 -> kept_duration timeline!)
         if has_audio and profile_name not in captions_cache:
             t0 = time.perf_counter()
@@ -687,12 +789,15 @@ def run_batch(
                 uppercase=bool(cap_style["uppercase"]),
                 caption_language=cap_lang,
                 episode_id=episode_id,
-                denoise_audio=False,  # base_target already cleaned with UNIVERSAL_AUDIO_FILTER
+                denoise_audio=False,  # base_target already cleaned with studio polish chain
+                whisper_chunks=whisper_chunks,
+                prefer_bundled_font=True,
             )
             timings["captions"] += time.perf_counter() - t0
             captions_cache[profile_name] = cap_res
             caption_versions = cap_res.get("versions")
             suspect_repeats = list(cap_res.get("suspect_repeats") or [])
+            stuck_word_warnings = list(cap_res.get("stuck_word_warnings") or [])
             warnings.extend(cap_res.get("warnings") or [])
             if cap_res["ok"]:
                 detected_language = str(cap_res.get("detected_language") or "unknown")
@@ -705,11 +810,17 @@ def run_batch(
                     caption_files.append(cap_res["ass_path"])
                 caption_line_count = int(cap_res.get("caption_line_count") or 0)
                 dialogue_count = int(cap_res.get("dialogue_count") or 0)
+                if detect_retakes:
+                    wd = cap_res.get("words_data") or {}
+                    retake_flags = silence_cut.detect_retakes(wd.get("words") or cap_res.get("phrases") or [])
+                    if retake_flags:
+                        warnings.append(f"Retake diagnostic flagged {len(retake_flags)} repeated 3-word phrase(s) <= 8.0s.")
                 last_end = max((p["end"] for p in (cap_res.get("phrases") or [])), default=0.0)
                 print(
-                    f"[captions] ok=True source=silence_cut({kept_duration:.1f}s) last_end={last_end:.1f}s "
-                    f"detected={detected_language} ({language_probability:.2f}) "
-                    f"lines={caption_line_count} dialogue={dialogue_count} repeats={len(suspect_repeats)} font='{cap_font}'"
+                    f"[captions] ok=True source=silence_cut({kept_duration:.1f}s) chunks={whisper_chunks} "
+                    f"last_end={last_end:.1f}s detected={detected_language} ({language_probability:.2f}) "
+                    f"lines={caption_line_count} dialogue={dialogue_count} repeats={len(suspect_repeats)} "
+                    f"stuck_gt3s={len(stuck_word_warnings)} font='{cap_font}'"
                 )
             else:
                 blocked.extend(cap_res.get("blocked") or [])
@@ -816,6 +927,14 @@ def run_batch(
                 ass_to_burn = c_res["ass_path"]
 
         t0 = time.perf_counter()
+        # Hair-safe 2 fps OpenCV face tracking for punch-in zoom framing (graceful fallback without cv2)
+        face_box: dict[str, float] | None = None
+        if zooms:
+            f_res = faces.detect_speaker_face(base_target)
+            face_box = f_res.get("face_box")
+            face_note = f"ok={f_res['ok']} center={f_res['center']} hits={f_res['kept_hits']}/{f_res['hits']} ({f_res['reason']})"
+            print(f"[faces] {face_note}")
+
         # Fast segment-level static crop+scale zooms (zero slow talking-head zoompan)
         post_input_video = base_target
         if zooms:
@@ -829,6 +948,7 @@ def run_batch(
                 tmp_dir=tmp_dir,
                 has_audio=has_audio,
                 fps=render.TARGET_FPS,
+                face_box=face_box,
             )
             if z_res["ok"] and not z_res.get("skipped"):
                 post_input_video = zoomed_target
@@ -854,6 +974,7 @@ def run_batch(
                 disclaimer=disclaimer,
                 font_path=font_path,
                 callouts=callouts,
+                fonts_dir=cap_fonts_dir if cap_fonts_dir else None,
                 has_audio=has_audio,
                 fps=render.TARGET_FPS,
                 duration_seconds=kept_duration,
@@ -868,7 +989,7 @@ def run_batch(
             out_file.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(post_input_video, out_file)
 
-        # Optional SFX mixing at edit_plan sfx_cues (-14dB adelay)
+        # Optional SFX mixing at edit_plan sfx_cues (-14dB adelay, normalize=0)
         if has_audio and sfx_cues and sfx_map:
             pre_sfx = Path(tmp_dir) / "segments" / fmt / "pre_sfx.mp4"
             shutil.copy2(out_file, pre_sfx)
@@ -886,11 +1007,28 @@ def run_batch(
         else:
             print(f"[sfx] format={fmt} skipped (audio={has_audio}, cues={len(sfx_cues)}, files={len(sfx_map)})")
 
-        # Optional background music mixing with sidechain ducking
-        if music_track and has_audio:
+        # Optional background music mixing (real track in assets/music/ or procedural NumPy BGM at --music-bed on)
+        effective_music_track = music_track
+        effective_music_db = -22.0
+        if not effective_music_track and music_bed_mode == "on" and has_audio:
+            proc_bgm_path = Path(tmp_dir) / "audio" / f"{episode_id}_bgm_{int(round(bpm))}bpm.wav"
+            bgm_res = bgm.generate_bgm_wav(proc_bgm_path, duration=max(1.0, kept_duration), bpm=bpm)
+            if bgm_res["ok"] and bgm_res.get("path"):
+                effective_music_track = Path(bgm_res["path"])
+                effective_music_db = -18.0
+                print(f"[bgm] generated procedural 48kHz WAV ({bgm_res['bpm']:g} BPM, peak={bgm_res['peak']})")
+            elif bgm_res.get("warning"):
+                warnings.append(bgm_res["warning"])
+
+        if effective_music_track and has_audio:
             pre_music = Path(tmp_dir) / "segments" / fmt / "pre_music.mp4"
             shutil.copy2(out_file, pre_music)
-            mix_res = render.mix_background_music(pre_music, music_track, out_file)
+            mix_res = render.mix_background_music(
+                pre_music,
+                effective_music_track,
+                out_file,
+                music_volume_db=effective_music_db,
+            )
             if not mix_res["ok"]:
                 blocked.extend(mix_res["blocked"])
                 shutil.copy2(pre_music, out_file)
@@ -899,14 +1037,23 @@ def run_batch(
 
         outputs.append({"format": fmt, "path": str(out_file), "status": "rendered"})
 
-        # Automated QC + lightweight 4x2 phone preview contact sheet
+        # Automated QC + IG safe-zone/caption/SFX preflight + lightweight 4x2 contact sheet
         t0 = time.perf_counter()
+        cap_phrases = (captions_cache.get(profile_name) or {}).get("phrases")
+        preflight = qc.evaluate_caption_and_sfx_preflight(
+            phrases=cap_phrases if fmt in render.CAPTION_BURN_FORMATS else None,
+            caption_language=cap_lang,
+            edit_plan=edit_plan,
+            sfx_cues=sfx_cues,
+        )
         preview_png = ep_out_dir / f"{episode_id}_{fmt}_preview.png"
         qc_res = qc.run_qc_and_preview(
             video_path=out_file,
             format_name=fmt,
             preview_png=preview_png,
             expected_audio=has_audio,
+            expected_duration=kept_duration,
+            preflight_checks=preflight,
         )
         timings["qc"] += time.perf_counter() - t0
         blocked.extend(qc_res.pop("blocked", []))
@@ -914,6 +1061,8 @@ def run_batch(
 
     timings["total"] = time.perf_counter() - run_t0
     print(format_timing_line(timings))
+    if qc_results:
+        print(qc.format_check_summary(qc_results))
 
     write_report(
         report_path, episode_id, title, mode, False, source_desc, probe_meta,
@@ -925,7 +1074,9 @@ def run_batch(
         words_json_path=words_json_path, edit_plan_summary=edit_plan_summary,
         formats_label=formats_label, silence_stats=silence_stats,
         caption_versions=caption_versions, suspect_repeats=suspect_repeats,
-        timings=timings,
+        timings=timings, audio_clean_mode=clean_mode, retake_flags=retake_flags,
+        stuck_word_warnings=stuck_word_warnings, face_note=face_note,
+        ab_audio_path=ab_audio_path,
     )
     write_status(
         Path(status_path), episode_id, mode, False, outputs, qc_results,
@@ -960,6 +1111,39 @@ def build_parser() -> argparse.ArgumentParser:
         help="Output caption language (tanglish, english, or tamil; default: tanglish)",
     )
     parser.add_argument(
+        "--audio-clean-mode",
+        default=audio_clean.DEFAULT_AUDIO_CLEAN_MODE,
+        choices=list(audio_clean.AUDIO_CLEAN_MODES),
+        help="Voice cleanup mode: light (EQ/de-ess FFmpeg chain) or strong (48kHz STFT spectral gate + polish)",
+    )
+    parser.add_argument(
+        "--ab-audio",
+        action="store_true",
+        help="Emit an original-vs-cleaned WAV snippet in out/<episode_id>/ for headphone spot-checking",
+    )
+    parser.add_argument(
+        "--detect-retakes",
+        action="store_true",
+        help="Report-only diagnostic flagging repeated 3-word phrases occurring within 8.0s",
+    )
+    parser.add_argument(
+        "--whisper-chunks",
+        action="store_true",
+        help="Transcribe in 4.0s overlapping windows (0.5s overlap, language=None per chunk in tanglish mode)",
+    )
+    parser.add_argument(
+        "--music-bed",
+        default="off",
+        choices=["off", "on"],
+        help="Enable procedural 48kHz NumPy background music bed when assets/music/<style>/ is empty (default: off)",
+    )
+    parser.add_argument(
+        "--bpm",
+        type=float,
+        default=bgm.DEFAULT_BPM,
+        help="Tempo BPM for procedural NumPy background music bed (default: 92)",
+    )
+    parser.add_argument(
         "--use-spec-broll",
         action="store_true",
         help="Keep template spec broll_cues even when a custom --video-url override is supplied",
@@ -979,6 +1163,12 @@ def main(argv: list[str] | None = None) -> int:
         formats=args.formats,
         caption_language=args.caption_language,
         use_spec_broll=args.use_spec_broll,
+        audio_clean_mode=args.audio_clean_mode,
+        ab_audio=args.ab_audio,
+        detect_retakes=args.detect_retakes,
+        whisper_chunks=args.whisper_chunks,
+        music_bed=args.music_bed,
+        bpm=args.bpm,
     )
 
 
