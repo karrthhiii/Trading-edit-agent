@@ -1,0 +1,46 @@
+# Raw and rendered video artifacts
+*.mp4
+*.mov
+*.mkv
+*.avi
+*.webm
+*.m4v
+*.wav
+*.mp3
+*.aac
+*.flac
+
+# Temporary working directory
+tmp/
+
+# Inbox raw uploads (keep directory placeholder)
+inbox/*
+!inbox/.gitkeep
+
+# Output directory (keep .gitkeep and markdown reports)
+out/*.mp4
+out/**/*.mp4
+out/*.mov
+out/**/*.mov
+out/*.mkv
+out/**/*.mkv
+out/*.webm
+out/**/*.webm
+!out/.gitkeep
+!out/*_REPORT.md
+
+# Python caches & virtualenvs
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+.env
+.env.*
+
+# OS / editor artifacts
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
