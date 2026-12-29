@@ -12,7 +12,7 @@ Active Phase: Core Pro-Editor Modules Complete (Steps 1–4 + Captions, B-Roll, 
 - [x] Folders & ignores: `inbox/`, `specs/`, `out/`, `pipeline/`, `config/`, `.gitignore`, `.antigravityignore`
 - [x] Permanent rules & state: `AGENTS.md`, `GEMINI.md`, `PROJECT_STATE.md`
 - [x] Specs: `specs/episode_01.json` (`mode: "trading"`), `specs/podcast_template.json` (`mode: "podcast"`)
-- [x] Ingest & metadata: `pipeline/ingest.py`
+- [x] Ingest & metadata: `pipeline/ingest.py` (`gdown <file_id> -O <output_path>` without deprecated `--fuzzy`, HTML permission-page check)
 - [x] Silence cutting: `pipeline/silence_cut.py` (`short_form`, `yt_talk`, `podcast` profiles)
 - [x] Auto-captions: `pipeline/captions.py` + `config/trading_glossary.txt` (post-cut `faster-whisper` CPU `int8`, `.srt` + mobile-safe 9:16 `.ass`)
 - [x] Zero-cost B-roll: `pipeline/broll.py` (local `inbox/` -> Pixabay -> Coverr -> Cloudflare FLUX Ken Burns `zoompan` -> FFmpeg slate card; 24h cache in `tmp/cache/`)
@@ -20,7 +20,7 @@ Active Phase: Core Pro-Editor Modules Complete (Steps 1–4 + Captions, B-Roll, 
 - [x] Automated QC & previews: `pipeline/qc.py` (`ffprobe`, `blackdetect`, `freezedetect`, `volumedetect`, PASS/FAIL table, 4x2 PNG contact sheets)
 - [x] Batch orchestrator: `run_batch.py` (report includes QC table, B-roll licenses, YouTube chapters in podcast mode, concise `STATUS.md`)
 - [x] Cloud workflow: `.github/workflows/edit_batch.yml` (`faster-whisper`, `actions/cache@v4` for pip & HuggingFace, optional B-roll secrets)
-- [x] Unit tests: `tests/test_pipeline.py` (24/24 passing)
+- [x] Unit tests: `tests/test_pipeline.py` (25/25 passing)
 - [x] Handoff log: `UPDATE.md` (repo + user-facing artifact)
 
 ## Next Recommended Action

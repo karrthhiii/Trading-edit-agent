@@ -72,8 +72,8 @@ def download_with_gdown(url: str, output_path: Path) -> dict[str, Any]:
         }
 
     file_id = extract_drive_file_id(url)
-    target = f"https://drive.google.com/uc?id={file_id}" if file_id else url
-    cmd = [gdown_bin, "--fuzzy", target, "-O", str(output_path)]
+    target = file_id if file_id else url
+    cmd = [gdown_bin, target, "-O", str(output_path)]
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
     except Exception as exc:
@@ -91,6 +91,32 @@ def download_with_gdown(url: str, output_path: Path) -> dict[str, Any]:
             "path": None,
             "source_type": "gdrive",
             "blocked": [make_blocked_entry("ingest", "gdown download failed", err[-400:])],
+        }
+
+    try:
+        with open(output_path, "rb") as fh:
+            head = fh.read(256).lstrip().lower()
+    except OSError as exc:
+        return {
+            "ok": False,
+            "path": None,
+            "source_type": "gdrive",
+            "blocked": [make_blocked_entry("ingest", "Failed to verify downloaded file", str(exc))],
+        }
+
+    if head.startswith(b"<html") or head.startswith(b"<!doctype html"):
+        output_path.unlink(missing_ok=True)
+        return {
+            "ok": False,
+            "path": None,
+            "source_type": "gdrive",
+            "blocked": [
+                make_blocked_entry(
+                    "ingest",
+                    "Google Drive link is private—set sharing to 'Anyone with the link (Viewer)' and re-run.",
+                    url,
+                )
+            ],
         }
 
     return {"ok": True, "path": str(output_path), "source_type": "gdrive", "blocked": []}

@@ -1,30 +1,17 @@
 # UPDATE.md
 
-- **Step Completed:** Pro-Editor Upgrades (Auto-Captions Engine, Zero-Cost B-Roll Fallback, Podcast Mode Preset, Automated QC + 4x2 Preview Sheet, Workflow Caching)
+- **Step Completed:** Fix `gdown: error: unrecognized arguments: --fuzzy` & HTML Permission-Page Check
 - **Files Created / Updated:**
-  - `config/trading_glossary.txt` (created: `XAUUSD`, `ICT`, `SMC`, `FVG`, `Order Block`, `Liquidity Sweep`, `SL`, `TP`, `R:R`, `Breakeven`)
-  - `pipeline/captions.py` (created: post-cut `faster-whisper` CPU `int8` `base`, 3–5 word phrase chunking, `.srt` + mobile-safe 9:16 `.ass` with safe zones bottom>=280px, top>=180px, left/right>=70px, dark box, active-word emphasis, non-blocking `BLOCKED` if missing)
-  - `pipeline/broll.py` (created: `(a)` local `inbox/` -> `(b)` Pixabay API w/ 24h `tmp/cache/` & vertical preference -> `(c)` Coverr free stock API -> `(d)` Cloudflare Workers AI FLUX + Ken Burns `zoompan` -> `(e)` local FFmpeg clean slate card; logs licenses/attributions)
-  - `pipeline/qc.py` (created: `ffprobe`, `blackdetect`, `freezedetect`, `volumedetect`/silence checks, Markdown PASS/FAIL QC table, 4x2 PNG phone preview sheet generator)
-  - `specs/podcast_template.json` (created: `mode: "podcast"`, blank disclaimer, chapters template)
-  - `specs/episode_01.json` (updated: explicit `mode: "trading"`, added `query` on `broll_cues`)
-  - `pipeline/silence_cut.py` (updated: added `podcast` profile `-36dB`, `1.2s`, `0.20s` pad)
-  - `pipeline/render.py` (updated: `PODCAST_AUDIO_FILTER`, blank disclaimer support, `apply_post_overlays` for B-roll overlays + `.ass` burn-in into `reel_9x16`/`yt_short` with `-c:a copy`)
-  - `pipeline/__init__.py` (updated: exported `broll`, `captions`, `qc`, bumped to `0.2.0`)
-  - `run_batch.py` (updated: full orchestration for trading/podcast modes, post-cut captions on trimmed audio, per-orientation B-roll resolution, QC table, copy-paste YouTube chapters in report, concise 11-line `STATUS.md`)
-  - `.github/workflows/edit_batch.yml` (updated: `faster-whisper` install, `actions/cache@v4` for `~/.cache/pip` and `~/.cache/huggingface`, optional secrets `PIXABAY_API_KEY`, `COVERR_API_KEY`, `CF_ACCOUNT_ID`, `CF_API_TOKEN`)
-  - `.gitignore` (updated: ignore `out/**/*.png`, `out/**/*.srt`, `out/**/*.ass` while keeping `!out/.gitkeep` and `!out/*_REPORT.md`)
-  - `tests/test_pipeline.py` (expanded from 12 to 24 offline unit tests)
-  - `STATUS.md`, `out/episode_01_REPORT.md`, `out/podcast_01_REPORT.md` (updated via dry-runs)
-  - `PROJECT_STATE.md`, `UPDATE.md` (updated)
+  - `pipeline/ingest.py` (removed `--fuzzy`, passed extracted Google Drive `file_id` directly to `gdown <file_id> -O <output_path>`, added post-download `<html` / `<!DOCTYPE html` check returning a clear `BLOCKED` entry and deleting the invalid HTML file)
+  - `tests/test_pipeline.py` (added `test_gdown_omits_fuzzy_flag_and_blocks_html_response`)
+  - `PROJECT_STATE.md` (updated ingest notes and test count `25/25`)
+  - `UPDATE.md` (updated in repo root and user-facing Artifact)
 - **What Was Fixed / Verified:**
-  - `python3 -m unittest discover -s tests -v`: **Ran 24 tests in 0.006s — OK** (covers all original Step 1–4 tests plus glossary loading, safe-zone ASS margin clamping, missing `faster-whisper` non-blocking `BLOCKED`, 24h cache expiry, Pixabay vertical preference, full `(a)->(b)->(c)->(d)->(e)` B-roll fallback order, Ken Burns/slate FFmpeg builders, podcast audio chain & blank disclaimer, post-overlay B-roll + ASS builder, QC command builders/parsers/table, and YouTube chapter formatting).
-  - `python3 run_batch.py --spec specs/episode_01.json --dry-run`: **Exit 0**, `DRY_RUN`, `3/3` planned, `Cue 0` planned as `slate_card_planned` (0 secrets), `0` blocked, `3` expected dry-run warnings (missing local `ffmpeg`, `ffprobe`, `faster-whisper`). Fixed trailing em-dash in report B-roll line when attribution is blank.
-  - `python3 run_batch.py --spec specs/podcast_template.json --dry-run`: **Exit 0**, `DRY_RUN` (`podcast`), `3/3` planned, copy-paste YouTube chapters rendered in `out/podcast_01_REPORT.md`, `0` blocked.
-  - `edit_batch.yml` tab-free indentation check passed.
-  - All changes committed and pushed to `origin/main`.
+  - Removed deprecated `--fuzzy` flag from `download_with_gdown` in `pipeline/ingest.py`; now runs `gdown <file_id> -O <output_path>` (or falls back to raw URL if no file ID is extracted).
+  - Added post-download check reading the first 256 bytes; if stripped lowercase content starts with `<html` or `<!doctype html`, deletes the file and returns `BLOCKED`: `"Google Drive link is private—set sharing to 'Anyone with the link (Viewer)' and re-run."`
+  - `python3 -m unittest discover -s tests -v`: **Ran 25 tests in 0.008s — OK**.
+  - Committed and pushed to `origin/main`.
 - **Still Needs Fixing / Pending:**
-  - Real FFmpeg + `faster-whisper` end-to-end execution has not run locally (no `ffmpeg`/`ffprobe`/`faster-whisper` on devbox); needs verification on GitHub Actions.
-  - Note: `AGENTS.md` / `GEMINI.md` Rule 6 still states "Do NOT build B-roll search or Whisper captions until requested"; left untouched since they were explicitly requested in this turn—update those lines only if desired.
+  - Re-run the GitHub Actions workflow with the Google Drive URL to confirm real `gdown` download succeeds end-to-end.
 - **Recommendations for Gemini:**
-  - Trigger `.github/workflows/edit_batch.yml` manually with `smoke_test: true` and `dry_run: false` (zero secrets needed) to verify `ffmpeg`/`ffprobe`, `faster-whisper` CPU `int8` download/cache (0-speech sine wave should emit a warning with 0 `BLOCKED`), slate-card B-roll overlay, QC table, and 4x2 `*_preview.png` sheets. Note that the 2.0s static slate card in `episode_01.json` sits right at the `freezedetect=d=2.0` threshold and may legitimately flag a freeze event in QC—confirm whether to shorten the cue or relax `freezedetect` threshold after inspecting the first real cloud artifact.
+  - Trigger `.github/workflows/edit_batch.yml` again with your Google Drive link (`dry_run: false`, `smoke_test: false`) and verify the file downloads cleanly without `--fuzzy` or HTML permission errors. Ensure the Drive file sharing is set to **Anyone with the link (Viewer)**.

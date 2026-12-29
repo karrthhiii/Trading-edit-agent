@@ -40,6 +40,28 @@ class TestIngest(unittest.TestCase):
         self.assertTrue(len(res["blocked"]) == 1)
         self.assertEqual(res["blocked"][0]["stage"], "ingest")
 
+    def test_gdown_omits_fuzzy_flag_and_blocks_html_response(self) -> None:
+        drive_url = "https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrSt/view?usp=sharing"
+        with tempfile.TemporaryDirectory() as td:
+            out_path = Path(td) / "raw.mp4"
+            captured_cmds: list[list[str]] = []
+
+            def fake_run(cmd: list[str], capture_output: bool, text: bool, timeout: int):
+                captured_cmds.append(cmd)
+                out_path.write_bytes(b"<!DOCTYPE html><html><body>Sign in</body></html>")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with mock.patch("pipeline.ingest.shutil.which", return_value="/usr/local/bin/gdown"), \
+                 mock.patch("pipeline.ingest.subprocess.run", side_effect=fake_run):
+                res = ingest.download_with_gdown(drive_url, out_path)
+
+            self.assertEqual(len(captured_cmds), 1)
+            self.assertNotIn("--fuzzy", captured_cmds[0])
+            self.assertEqual(captured_cmds[0], ["/usr/local/bin/gdown", "1AbCdEfGhIjKlMnOpQrSt", "-O", str(out_path)])
+            self.assertFalse(res["ok"])
+            self.assertIn("Google Drive link is private", res["blocked"][0]["reason"])
+            self.assertFalse(out_path.exists())
+
     def test_parse_ffprobe_json(self) -> None:
         payload = {
             "streams": [
