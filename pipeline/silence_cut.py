@@ -117,9 +117,13 @@ def silences_to_keep_intervals(
     ]
 
 
-def build_silencedetect_cmd(media_path: str | Path, profile_name: str = "short_form") -> list[str]:
+def build_silencedetect_cmd(
+    media_path: str | Path,
+    profile_name: str = "short_form",
+    profile_override: dict[str, float] | None = None,
+) -> list[str]:
     """Build the FFmpeg silencedetect command for the chosen pacing profile."""
-    profile = get_profile(profile_name)
+    profile = dict(profile_override) if profile_override else get_profile(profile_name)
     noise_str = f"{profile['noise_db']:g}dB"
     dur_str = f"{profile['min_silence']:g}"
     return [
@@ -143,10 +147,11 @@ def build_edl_dict(
     profile_name: str,
     silences: list[tuple[float, float]],
     keep_intervals: list[tuple[float, float]],
+    profile_override: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     """Build a serializable EDL JSON dictionary."""
     kept_duration = round(sum(e - s for s, e in keep_intervals), 4)
-    profile = get_profile(profile_name)
+    profile = dict(profile_override) if profile_override else get_profile(profile_name)
     return {
         "episode_id": episode_id,
         "source_path": source_path,
@@ -175,9 +180,10 @@ def detect_silences(
     total_duration: float,
     profile_name: str = "short_form",
     episode_id: str = "episode",
+    profile_override: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     """Run FFmpeg silencedetect and compute keep intervals + EDL."""
-    profile = get_profile(profile_name)
+    profile = dict(profile_override) if profile_override else get_profile(profile_name)
     ffmpeg_bin = shutil.which("ffmpeg")
     if not ffmpeg_bin:
         return {
@@ -194,7 +200,7 @@ def detect_silences(
             ],
         }
 
-    cmd = build_silencedetect_cmd(media_path, profile_name=profile_name)
+    cmd = build_silencedetect_cmd(media_path, profile_name=profile_name, profile_override=profile)
     cmd[0] = ffmpeg_bin
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
@@ -234,6 +240,7 @@ def detect_silences(
         profile_name=profile_name,
         silences=silences,
         keep_intervals=keep_intervals,
+        profile_override=profile,
     )
     return {
         "ok": True,

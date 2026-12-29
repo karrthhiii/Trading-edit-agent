@@ -43,7 +43,7 @@ def build_blackdetect_cmd(video_path: str | Path, min_duration: float = 0.5, pix
     ]
 
 
-def build_freezedetect_cmd(video_path: str | Path, noise: float = 0.003, min_duration: float = 2.0) -> list[str]:
+def build_freezedetect_cmd(video_path: str | Path, noise: float = 0.003, min_duration: float = 3.0) -> list[str]:
     """Build FFmpeg freezedetect command."""
     return [
         "ffmpeg",

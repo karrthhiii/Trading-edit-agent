@@ -1,11 +1,13 @@
 # Episode Report: `episode_01`
 
 - **Title:** Reading Market Structure Before the Open (Educational Breakdown)
+- **Style Preset:** `motivational`
 - **Preset Mode:** `trading`
 - **Run Mode:** dry-run
 - **Status:** `DRY_RUN`
-- **Timestamp:** 2026-12-29 11:29:24 UTC
+- **Timestamp:** 2026-12-29 11:43:43 UTC
 - **Source:** `inbox/episode_01_raw.mp4`
+- **Background Music:** Skipped — no MP3/WAV found in `assets/music/motivational/`
 
 ## Media Probe
 - Not probed (dry-run or source unavailable).

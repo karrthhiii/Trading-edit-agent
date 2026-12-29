@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 import run_batch
-from pipeline import broll, captions, ingest, qc, render, silence_cut
+from pipeline import broll, captions, ingest, qc, render, silence_cut, styles
 
 
 class TestIngest(unittest.TestCase):
@@ -165,7 +165,8 @@ class TestRenderBuilders(unittest.TestCase):
         self.assertIn("1080:1920", vfilter)
         self.assertIn("boxblur", vfilter)
         self.assertIn("drawtext=", vfilter)
-        self.assertIn("h-th-240", vfilter)
+        self.assertIn("y=150", vfilter)
+        self.assertNotIn("h-th-240", vfilter)
         self.assertEqual(warnings, [])
 
     def test_9x16_full_frame_without_font_warns_without_crashing(self) -> None:
@@ -380,7 +381,7 @@ class TestBroll(unittest.TestCase):
 class TestQCAndPodcastChapters(unittest.TestCase):
     def test_qc_command_builders_and_parsers(self) -> None:
         self.assertIn("blackdetect=", " ".join(qc.build_blackdetect_cmd("a.mp4")))
-        self.assertIn("freezedetect=", " ".join(qc.build_freezedetect_cmd("a.mp4")))
+        self.assertIn("freezedetect=n=0.003:d=3", " ".join(qc.build_freezedetect_cmd("a.mp4")))
         self.assertIn("volumedetect", " ".join(qc.build_audio_check_cmd("a.mp4")))
         preview_cmd = " ".join(qc.build_preview_sheet_cmd("a.mp4", "p.png", duration=4.0))
         self.assertIn("tile=4x2", preview_cmd)
@@ -411,6 +412,81 @@ class TestQCAndPodcastChapters(unittest.TestCase):
             [{"start": 0, "label": "Intro"}, {"start": 125, "label": "Topic"}, {"start": 3661, "label": "Wrap"}]
         )
         self.assertEqual(lines, ["00:00 Intro", "02:05 Topic", "1:01:01 Wrap"])
+
+
+class TestStylesAndMusic(unittest.TestCase):
+    def test_all_five_style_presets_configured(self) -> None:
+        expected = ("lesson", "motivational", "emotional", "update", "conversation")
+        self.assertEqual(styles.STYLE_NAMES, expected)
+        for name in expected:
+            cfg = styles.get_style(name)
+            self.assertEqual(cfg["name"], name)
+            self.assertIn("noise_db", cfg["silence"])
+            self.assertIn("min_silence", cfg["silence"])
+            self.assertIn("pad", cfg["silence"])
+            self.assertIn("uppercase", cfg["captions"])
+            self.assertIn("max_words_per_line", cfg["captions"])
+            self.assertIn("highlight_color", cfg["captions"])
+            self.assertIn("font_size", cfg["captions"])
+            self.assertEqual(cfg["music_dir"], f"assets/music/{name}")
+            self.assertTrue(cfg["broll_mood_suffix"])
+
+        # Disclaimer rule: only lesson defaults to True
+        self.assertTrue(styles.get_style("lesson")["show_disclaimer"])
+        for other in ("motivational", "emotional", "update", "conversation"):
+            self.assertFalse(styles.get_style(other)["show_disclaimer"])
+
+        # Color grades
+        self.assertEqual(styles.get_style("lesson")["video_grade"], "")
+        self.assertEqual(styles.get_style("update")["video_grade"], "")
+        self.assertEqual(styles.get_style("conversation")["video_grade"], "")
+        self.assertEqual(styles.get_style("motivational")["video_grade"], "eq=contrast=1.06:saturation=1.12")
+        self.assertEqual(styles.get_style("emotional")["video_grade"], "eq=contrast=1.05:saturation=0.78,vignette=PI/5")
+
+    def test_broll_mood_suffix_and_uppercase_ass(self) -> None:
+        self.assertIn("cinematic", styles.apply_broll_mood("desk setup", "motivational"))
+        phrases = [{"start": 0.0, "end": 1.0, "text": "stay disciplined", "words": [{"word": "stay", "start": 0.0, "end": 0.5}, {"word": "disciplined", "start": 0.5, "end": 1.0}]}]
+        ass = captions.phrases_to_ass(phrases, uppercase=True, font_size=66, active_color="&H0000D7FF&")
+        self.assertIn("STAY", ass)
+        self.assertIn("DISCIPLINED", ass)
+        self.assertIn(",66,", ass)
+
+    def test_video_grade_in_filter_and_yt_talk_disclaimer_bottom(self) -> None:
+        vf_mot, warnings = render.build_video_filter(
+            format_name="reel_9x16",
+            chart_crop="blur_bg_pad",
+            disclaimer="",
+            font_path=None,
+            video_grade=styles.get_style("motivational")["video_grade"],
+        )
+        self.assertEqual(warnings, [])
+        self.assertIn("eq=contrast=1.06:saturation=1.12", vf_mot)
+        self.assertNotIn("drawtext=", vf_mot)
+
+        vf_talk, _ = render.build_video_filter(
+            format_name="yt_talk",
+            disclaimer="Educational commentary only. Not financial advice.",
+            font_path="/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        )
+        self.assertIn("h-th-60", vf_talk)
+
+    def test_music_mix_cmd_and_folder_discovery(self) -> None:
+        cmd = render.build_music_mix_cmd("in.mp4", "assets/music/motivational/bg.mp3", "out.mp4")
+        joined = " ".join(cmd)
+        self.assertIn("-stream_loop -1", joined)
+        self.assertIn("volume=-22dB", joined)
+        self.assertIn("sidechaincompress=", joined)
+        self.assertIn("amix=inputs=2:duration=first", joined)
+        self.assertIn("-c:v copy", joined)
+        self.assertIn("-c:a aac -b:a 192k", joined)
+
+        with tempfile.TemporaryDirectory() as td:
+            mdir = Path(td) / "assets" / "music" / "motivational"
+            mdir.mkdir(parents=True)
+            self.assertIsNone(styles.find_music_track("motivational", root_dir=td))
+            track = mdir / "focus.mp3"
+            track.write_bytes(b"ID3fake")
+            self.assertEqual(styles.find_music_track("motivational", root_dir=td), track)
 
 
 if __name__ == "__main__":

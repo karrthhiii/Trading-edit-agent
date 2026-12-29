@@ -23,6 +23,17 @@ on:
         required: false
         default: false
         type: boolean
+      style:
+        description: "One-tap video style preset"
+        required: false
+        default: "lesson"
+        type: choice
+        options:
+          - lesson
+          - motivational
+          - emotional
+          - update
+          - conversation
 
 jobs:
   edit-batch:
@@ -87,15 +98,16 @@ jobs:
           VIDEO_URL: ${{ inputs.video_url }}
           DRY_RUN: ${{ inputs.dry_run }}
           SMOKE_TEST: ${{ inputs.smoke_test }}
+          STYLE: ${{ inputs.style }}
           PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
           COVERR_API_KEY: ${{ secrets.COVERR_API_KEY }}
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
         run: |
           if [ "$SMOKE_TEST" = "true" ]; then
-            python3 run_batch.py --spec "$SPEC_PATH" --local-path tmp/smoke_raw.mp4
+            python3 run_batch.py --spec "$SPEC_PATH" --local-path tmp/smoke_raw.mp4 --style "${STYLE:-lesson}"
           else
-            ARGS=(--spec "$SPEC_PATH")
+            ARGS=(--spec "$SPEC_PATH" --style "${STYLE:-lesson}")
             if [ -n "$VIDEO_URL" ]; then
               ARGS+=(--video-url "$VIDEO_URL")
             fi

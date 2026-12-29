@@ -1,17 +1,26 @@
 # UPDATE.md
 
-- **Step Completed:** Fix `gdown: error: unrecognized arguments: --fuzzy` & HTML Permission-Page Check
+- **Step Completed:** Part A (3 QA Fixes) + Part B (5 One-Tap Video Style Presets & Optional Music Mixing)
 - **Files Created / Updated:**
-  - `pipeline/ingest.py` (removed `--fuzzy`, passed extracted Google Drive `file_id` directly to `gdown <file_id> -O <output_path>`, added post-download `<html` / `<!DOCTYPE html` check returning a clear `BLOCKED` entry and deleting the invalid HTML file)
-  - `tests/test_pipeline.py` (added `test_gdown_omits_fuzzy_flag_and_blocks_html_response`)
-  - `PROJECT_STATE.md` (updated ingest notes and test count `25/25`)
-  - `UPDATE.md` (updated in repo root and user-facing Artifact)
+  - `pipeline/styles.py` (created: `lesson`, `motivational`, `emotional`, `update`, `conversation` presets with silence pacing, caption style, video color grade, default disclaimer flag, `assets/music/<style>/`, and B-roll mood suffix; helpers `get_style`, `apply_broll_mood`, `find_music_track`)
+  - `assets/music/{lesson,motivational,emotional,update,conversation}/.gitkeep` (created 5 music drop-in folders)
+  - `pipeline/render.py` (moved 9:16 disclaimer `drawtext` to top safe zone `y=150`, kept `yt_talk` at `h-th-60`, added optional `video_grade`, added `build_music_mix_cmd` & `mix_background_music` with `-stream_loop -1`, `volume=-22dB`, and `sidechaincompress` ducking)
+  - `pipeline/qc.py` (raised `freezedetect` default `min_duration` from `2.0s` to `3.0s`)
+  - `pipeline/silence_cut.py` (added `profile_override` support for style preset pacing)
+  - `pipeline/captions.py` (added `uppercase`, `font_size`, and `active_color` forwarding in `phrases_to_ass`, `save_captions_files`, `generate_captions`)
+  - `pipeline/__init__.py` (exported `styles`, bumped to `0.3.0`)
+  - `run_batch.py` (added `--style` CLI flag overriding spec, applied preset silence/caption/grade/B-roll mood/disclaimer rule, added optional background music mix with clean skip note in report)
+  - `.github/workflows/edit_batch.yml` (added `workflow_dispatch` choice dropdown `style` defaulting to `lesson`, passed `--style "${STYLE:-lesson}"` to `run_batch.py`)
+  - `AGENTS.md`, `GEMINI.md` (updated Rule 6 to reflect active full pro-editor pipeline)
+  - `tests/test_pipeline.py` (updated disclaimer `y=150` and `freezedetect=n=0.003:d=3` checks; added `TestStylesAndMusic` suite; 29/29 passing)
+  - `out/episode_01_REPORT.md`, `STATUS.md` (updated via `--style motivational --dry-run`)
+  - `PROJECT_STATE.md`, `UPDATE.md` (updated)
 - **What Was Fixed / Verified:**
-  - Removed deprecated `--fuzzy` flag from `download_with_gdown` in `pipeline/ingest.py`; now runs `gdown <file_id> -O <output_path>` (or falls back to raw URL if no file ID is extracted).
-  - Added post-download check reading the first 256 bytes; if stripped lowercase content starts with `<html` or `<!doctype html`, deletes the file and returns `BLOCKED`: `"Google Drive link is private—set sharing to 'Anyone with the link (Viewer)' and re-run."`
-  - `python3 -m unittest discover -s tests -v`: **Ran 25 tests in 0.008s — OK**.
+  - `python3 -m unittest discover -s tests -v`: **Ran 29 tests in 0.009s — OK** (includes `gdown` `--fuzzy` removal/HTML check, top-zone `y=150` disclaimer on 9:16, bottom `h-th-60` on `yt_talk`, `freezedetect` `3.0s` threshold, all 5 style presets, uppercase ASS rendering, video grade filters, B-roll mood suffix, music mixing command builder, and music folder discovery).
+  - `python3 run_batch.py --spec specs/episode_01.json --style motivational --dry-run`: **Exit 0**, `DRY_RUN` (`trading/motivational`), disclaimer omitted by default on non-`lesson` style, background music reported `Skipped — no MP3/WAV found in assets/music/motivational/`, `0` blocked.
+  - `edit_batch.yml` tab-free check passed.
   - Committed and pushed to `origin/main`.
 - **Still Needs Fixing / Pending:**
-  - Re-run the GitHub Actions workflow with the Google Drive URL to confirm real `gdown` download succeeds end-to-end.
+  - None locally. Real end-to-end cloud render with the new `style` dropdown and `y=150` / `d=3` QA fixes should be verified on GitHub Actions.
 - **Recommendations for Gemini:**
-  - Trigger `.github/workflows/edit_batch.yml` again with your Google Drive link (`dry_run: false`, `smoke_test: false`) and verify the file downloads cleanly without `--fuzzy` or HTML permission errors. Ensure the Drive file sharing is set to **Anyone with the link (Viewer)**.
+  - Run `.github/workflows/edit_batch.yml` on GitHub Actions using the new `style` dropdown (`lesson` to verify top-zone `y=150` disclaimer and zero false freeze flags on the 2s slate card; `motivational` or `emotional` to verify color grades and uppercase/minimal caption styling). Drop royalty-free `.mp3`/`.wav` tracks into `assets/music/<style>/` whenever ready to enable automatic ducked background music.

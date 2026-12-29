@@ -72,7 +72,7 @@ def escape_filter_path(path: str | Path) -> str:
 
 def _disclaimer_drawtext(format_name: str, disclaimer: str, font_path: str) -> str:
     if format_name in {"reel_9x16", "yt_short"}:
-        safe_y = "h-th-240"
+        safe_y = "150"
         font_size = 28
     else:
         safe_y = "h-th-60"
@@ -92,6 +92,7 @@ def build_video_filter(
     chart_crop: str = "blur_bg_pad",
     disclaimer: str = DEFAULT_DISCLAIMER,
     font_path: str | None = None,
+    video_grade: str = "",
 ) -> tuple[str, list[str]]:
     """Build FFmpeg video filtergraph string for the target format and chart crop mode.
 
@@ -127,6 +128,7 @@ def build_video_filter(
                 chart_crop="blur_bg_pad",
                 disclaimer=disclaimer,
                 font_path=font_path,
+                video_grade=video_grade,
             )
     else:
         # yt_talk (16:9)
@@ -136,14 +138,22 @@ def build_video_filter(
         )
         in_label = ""
 
+    post_ops: list[str] = []
+    grade = (video_grade or "").strip()
+    if grade:
+        post_ops.append(grade)
+
     if disclaimer and disclaimer.strip():
         if font_path:
-            drawtext = _disclaimer_drawtext(format_name, disclaimer, font_path)
-            if in_label:
-                return f"{base_filter};{in_label}{drawtext}[vout]", warnings
-            return f"{base_filter},{drawtext}", warnings
+            post_ops.append(_disclaimer_drawtext(format_name, disclaimer, font_path))
+        else:
+            warnings.append("No system font found; skipping disclaimer drawtext overlay.")
 
-        warnings.append("No system font found; skipping disclaimer drawtext overlay.")
+    if post_ops:
+        ops_str = ",".join(post_ops)
+        if in_label:
+            return f"{base_filter};{in_label}{ops_str}[vout]", warnings
+        return f"{base_filter},{ops_str}", warnings
 
     if in_label:
         return f"{base_filter};{in_label}null[vout]", warnings
@@ -162,6 +172,7 @@ def build_segment_cmd(
     has_audio: bool = True,
     mode: str = "trading",
     audio_filter: str | None = None,
+    video_grade: str = "",
 ) -> tuple[list[str], list[str]]:
     """Build FFmpeg command for trimming and encoding one low-memory segment."""
     vfilter, warnings = build_video_filter(
@@ -169,6 +180,7 @@ def build_segment_cmd(
         chart_crop=chart_crop,
         disclaimer=disclaimer,
         font_path=font_path,
+        video_grade=video_grade,
     )
     uses_complex = "[vout]" in vfilter
     af = audio_filter if audio_filter is not None else get_audio_filter(mode)
@@ -364,6 +376,83 @@ def apply_post_overlays(
     return {"ok": True, "output_path": str(out_path), "blocked": []}
 
 
+def build_music_mix_cmd(
+    video_path: str | Path,
+    music_path: str | Path,
+    output_path: str | Path,
+    music_volume_db: float = -22.0,
+) -> list[str]:
+    """Build FFmpeg command to loop music under voice with sidechain ducking (~-22dB)."""
+    filter_complex = (
+        f"[1:a]volume={music_volume_db:g}dB,aresample=async=1[bg_raw];"
+        f"[bg_raw][0:a]sidechaincompress=threshold=0.05:ratio=6:attack=20:release=250[bg_duck];"
+        f"[0:a][bg_duck]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]"
+    )
+    return [
+        "ffmpeg",
+        "-y",
+        "-hide_banner",
+        "-i",
+        str(video_path),
+        "-stream_loop",
+        "-1",
+        "-i",
+        str(music_path),
+        "-filter_complex",
+        filter_complex,
+        "-map",
+        "0:v:0",
+        "-map",
+        "[aout]",
+        "-c:v",
+        "copy",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "192k",
+        "-movflags",
+        "+faststart",
+        str(output_path),
+    ]
+
+
+def mix_background_music(
+    video_path: str | Path,
+    music_path: str | Path,
+    output_path: str | Path,
+    music_volume_db: float = -22.0,
+) -> dict[str, Any]:
+    """Mix a looped MP3/WAV track under voice using FFmpeg sidechain ducking."""
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        return {
+            "ok": False,
+            "output_path": str(output_path),
+            "blocked": [{"stage": "music", "reason": "ffmpeg is not installed in PATH", "detail": ""}],
+        }
+
+    out_path = Path(output_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    cmd = build_music_mix_cmd(video_path, music_path, out_path, music_volume_db=music_volume_db)
+    cmd[0] = ffmpeg_bin
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    except Exception as exc:
+        return {
+            "ok": False,
+            "output_path": str(out_path),
+            "blocked": [{"stage": "music", "reason": "Music mix failed", "detail": str(exc)[:300]}],
+        }
+    if proc.returncode != 0 or not out_path.exists():
+        err = (proc.stderr or proc.stdout or "Unknown ffmpeg error").strip()
+        return {
+            "ok": False,
+            "output_path": str(out_path),
+            "blocked": [{"stage": "music", "reason": "Music mix error", "detail": err[-300:]}],
+        }
+    return {"ok": True, "output_path": str(out_path), "blocked": []}
+
+
 def render_format(
     source_path: str | Path,
     keep_intervals: list[tuple[float, float]],
@@ -376,6 +465,7 @@ def render_format(
     font_path: str | None = None,
     mode: str = "trading",
     audio_filter: str | None = None,
+    video_grade: str = "",
 ) -> dict[str, Any]:
     """Render one target format using low-memory segment trimming + concat demuxer."""
     warnings: list[str] = []
@@ -430,6 +520,7 @@ def render_format(
             has_audio=has_audio,
             mode=mode,
             audio_filter=audio_filter,
+            video_grade=video_grade,
         )
         cmd[0] = ffmpeg_bin
         commands.append(cmd)

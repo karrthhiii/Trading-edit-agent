@@ -34,4 +34,4 @@
 ## 6. Verification & Scope
 - Keep offline unit tests passing: `python3 -m unittest discover -s tests -v`
 - Keep dry-run working without `ffmpeg`: `python3 run_batch.py --spec specs/episode_01.json --dry-run`
-- Do NOT build B-roll search or Whisper captions until requested.
+- Full pro-editor pipeline (ingest, silence-cut, Whisper captions, zero-cost B-roll, style presets, QC & preview sheets) is active; keep all modules ₹0 / $0 and non-blocking.

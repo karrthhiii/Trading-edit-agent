@@ -183,6 +183,7 @@ def phrases_to_ass(
     primary_color: str = "&H00FFFFFF&",
     active_color: str = "&H0000E5FF&",
     box_color: str = "&HB0101010&",
+    uppercase: bool = False,
 ) -> str:
     """Render mobile-safe, high-contrast 9:16 ASS subtitles with active-phrase emphasis."""
     margins = enforce_safe_margins(
@@ -227,7 +228,10 @@ def phrases_to_ass(
 
                 rendered_tokens: list[str] = []
                 for w_idx, w in enumerate(words):
-                    token = escape_ass_text(str(w["word"]).strip())
+                    raw_tok = str(w["word"]).strip()
+                    if uppercase:
+                        raw_tok = raw_tok.upper()
+                    token = escape_ass_text(raw_tok)
                     if w_idx == idx:
                         rendered_tokens.append(
                             f"{{\\c{active_color}\\fscx108\\fscy108}}{token}{{\\c{primary_color}\\fscx100\\fscy100}}"
@@ -240,7 +244,10 @@ def phrases_to_ass(
                     f"MobileSafe,,0,0,0,,{line_text}"
                 )
         else:
-            raw_text = escape_ass_text(str(phrase.get("text", "")).strip())
+            base_raw = str(phrase.get("text", "")).strip()
+            if uppercase:
+                base_raw = base_raw.upper()
+            raw_text = escape_ass_text(base_raw)
             if not raw_text:
                 continue
             events.append(
@@ -257,6 +264,9 @@ def save_captions_files(
     stem: str,
     play_res_x: int = 1080,
     play_res_y: int = 1920,
+    font_size: int = 60,
+    active_color: str = "&H0000E5FF&",
+    uppercase: bool = False,
 ) -> tuple[Path, Path]:
     """Save .srt and .ass caption files into out_dir and return (srt_path, ass_path)."""
     target_dir = Path(out_dir)
@@ -266,7 +276,14 @@ def save_captions_files(
 
     srt_path.write_text(phrases_to_srt(phrases), encoding="utf-8")
     ass_path.write_text(
-        phrases_to_ass(phrases, play_res_x=play_res_x, play_res_y=play_res_y),
+        phrases_to_ass(
+            phrases,
+            play_res_x=play_res_x,
+            play_res_y=play_res_y,
+            font_size=font_size,
+            active_color=active_color,
+            uppercase=uppercase,
+        ),
         encoding="utf-8",
     )
     return srt_path, ass_path
@@ -334,6 +351,9 @@ def generate_captions(
     tmp_dir: str | Path = "tmp/captions",
     max_words: int = 4,
     use_glossary: bool = True,
+    font_size: int = 60,
+    active_color: str = "&H0000E5FF&",
+    uppercase: bool = False,
 ) -> dict[str, Any]:
     """Run faster-whisper (CPU int8) on already silence-cut media and write SRT + ASS files."""
     try:
@@ -408,7 +428,14 @@ def generate_captions(
         }
 
     phrases = group_segments_into_phrases(segments, max_words=max_words)
-    srt_path, ass_path = save_captions_files(phrases, out_dir=out_dir, stem=stem)
+    srt_path, ass_path = save_captions_files(
+        phrases,
+        out_dir=out_dir,
+        stem=stem,
+        font_size=font_size,
+        active_color=active_color,
+        uppercase=uppercase,
+    )
     warnings: list[str] = []
     if not phrases:
         warnings.append(f"No speech detected for {stem}; generated empty SRT/ASS captions.")

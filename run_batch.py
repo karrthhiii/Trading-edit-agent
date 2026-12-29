@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from pipeline import broll, captions, ingest, qc, render, silence_cut
+from pipeline import broll, captions, ingest, qc, render, silence_cut, styles
 
 DEFAULT_DISCLAIMER = "Educational commentary only. Not financial advice."
 
@@ -63,6 +63,8 @@ def write_report(
     chapters: list[dict[str, Any]],
     warnings: list[str],
     blocked: list[dict[str, str]],
+    style_name: str = "lesson",
+    music_note: str = "",
 ) -> None:
     report_path.parent.mkdir(parents=True, exist_ok=True)
     status = "DRY_RUN" if dry_run else ("BLOCKED" if blocked else "OK")
@@ -72,11 +74,13 @@ def write_report(
         f"# Episode Report: `{episode_id}`",
         "",
         f"- **Title:** {title}",
+        f"- **Style Preset:** `{style_name}`",
         f"- **Preset Mode:** `{mode}`",
         f"- **Run Mode:** {'dry-run' if dry_run else 'render'}",
         f"- **Status:** `{status}`",
         f"- **Timestamp:** {now}",
         f"- **Source:** `{source_desc}`",
+        f"- **Background Music:** {music_note or 'Skipped'}",
         "",
         "## Media Probe",
     ]
@@ -144,6 +148,7 @@ def write_status(
     qc_results: list[dict[str, Any]],
     warnings: list[str],
     blocked: list[dict[str, str]],
+    style_name: str = "lesson",
 ) -> None:
     """Write a concise root STATUS.md (<20 lines)."""
     status = "DRY_RUN" if dry_run else ("BLOCKED" if blocked else "OK")
@@ -154,7 +159,7 @@ def write_status(
     lines = [
         "# STATUS",
         "",
-        f"- **Episode:** `{episode_id}` (`{mode}`)",
+        f"- **Episode:** `{episode_id}` (`{mode}` / `{style_name}`)",
         f"- **Mode:** `{'dry-run' if dry_run else 'render'}`",
         f"- **Result:** `{status}`",
         f"- **Updated:** {now}",
@@ -183,11 +188,25 @@ def _clip_broll_for_duration(assets: list[dict[str, Any]], kept_duration: float)
     return overlays
 
 
+def _apply_style_to_broll_cues(broll_cues: list[dict[str, Any]], style_name: str) -> list[dict[str, Any]]:
+    styled: list[dict[str, Any]] = []
+    for cue in broll_cues or []:
+        if not isinstance(cue, dict):
+            continue
+        base_q = str(cue.get("query") or cue.get("note") or "").strip()
+        updated = dict(cue)
+        if base_q:
+            updated["query"] = styles.apply_broll_mood(base_q, style_name)
+        styled.append(updated)
+    return styled
+
+
 def run_batch(
     spec_path: str | Path,
     video_url: str = "",
     local_path: str = "",
     dry_run: bool = False,
+    style: str = "",
     out_dir: str | Path = "out",
     tmp_dir: str | Path = "tmp",
     status_path: str | Path = "STATUS.md",
@@ -198,21 +217,39 @@ def run_batch(
     if mode not in {"trading", "podcast"}:
         mode = "trading"
 
+    # Style precedence: --style CLI flag > spec["style"] > default ("conversation" for podcast else "lesson")
+    default_style = "conversation" if mode == "podcast" else "lesson"
+    chosen_style_name = (style or spec.get("style") or default_style).strip().lower()
+    style_cfg = styles.get_style(chosen_style_name)
+    style_name = style_cfg["name"]
+
     title = str(spec.get("title", episode_id))
-    if "disclaimer" in spec:
-        disclaimer = str(spec.get("disclaimer") or "")
+    force_disclaimer = bool(spec.get("force_disclaimer", False))
+    if style_cfg["show_disclaimer"] or force_disclaimer:
+        disclaimer = str(spec.get("disclaimer") if "disclaimer" in spec else DEFAULT_DISCLAIMER)
     else:
-        disclaimer = "" if mode == "podcast" else DEFAULT_DISCLAIMER
+        disclaimer = ""
+
+    video_grade = str(style_cfg.get("video_grade") or "")
+    cap_style = style_cfg["captions"]
+    silence_override = style_cfg["silence"]
 
     chart_crop = str(spec.get("chart_crop", "blur_bg_pad"))
     target_formats = list(spec.get("target_formats") or ["reel_9x16", "yt_short", "yt_talk"])
     chapters = list(spec.get("chapters") or [])
-    broll_cues = list(spec.get("broll_cues") or [])
+    raw_broll_cues = list(spec.get("broll_cues") or [])
+    broll_cues = _apply_style_to_broll_cues(raw_broll_cues, style_name)
 
     spec_source = spec.get("source") or {}
     effective_url = (video_url or spec_source.get("video_url") or "").strip()
     effective_local = (local_path or spec_source.get("local_path") or "").strip()
     source_desc = effective_url or effective_local or "(unspecified)"
+
+    music_track = styles.find_music_track(style_name)
+    if music_track:
+        music_note = f"`{music_track.as_posix()}` (sidechain ducked at -22dB)"
+    else:
+        music_note = f"Skipped — no MP3/WAV found in `{style_cfg['music_dir']}/`"
 
     out_root = Path(out_dir)
     ep_out_dir = out_root / episode_id
@@ -259,6 +296,7 @@ def run_batch(
                 chart_crop=chart_crop,
                 disclaimer=disclaimer,
                 font_path=font_path,
+                video_grade=video_grade,
             )
             for w in fmt_warnings:
                 if w not in warnings:
@@ -268,13 +306,16 @@ def run_batch(
         write_report(
             report_path, episode_id, title, mode, True, source_desc, None,
             edl_paths, caption_files, broll_assets, outputs, qc_results,
-            chapters, warnings, blocked,
+            chapters, warnings, blocked, style_name=style_name, music_note=music_note,
         )
-        write_status(Path(status_path), episode_id, mode, True, outputs, qc_results, warnings, blocked)
-        print(f"[DRY_RUN] ({mode}) Planned {len(outputs)} outputs for {episode_id}. Report: {report_path}")
+        write_status(
+            Path(status_path), episode_id, mode, True, outputs, qc_results,
+            warnings, blocked, style_name=style_name,
+        )
+        print(f"[DRY_RUN] ({mode}/{style_name}) Planned {len(outputs)} outputs for {episode_id}. Report: {report_path}")
         return 0
 
-    # Real run: ingest -> probe -> silence_cut -> base render -> captions (post-cut) -> overlay -> QC
+    # Real run: ingest -> probe -> silence_cut -> base render -> captions (post-cut) -> overlay -> music -> QC
     ingest_res = ingest.resolve_input(
         local_path=effective_local,
         video_url=effective_url,
@@ -286,9 +327,12 @@ def run_batch(
         write_report(
             report_path, episode_id, title, mode, False, source_desc, None,
             edl_paths, caption_files, broll_assets, outputs, qc_results,
-            chapters, warnings, blocked,
+            chapters, warnings, blocked, style_name=style_name, music_note=music_note,
         )
-        write_status(Path(status_path), episode_id, mode, False, outputs, qc_results, warnings, blocked)
+        write_status(
+            Path(status_path), episode_id, mode, False, outputs, qc_results,
+            warnings, blocked, style_name=style_name,
+        )
         print(f"[BLOCKED] Ingest failed for {episode_id}. See {report_path}")
         return 0
 
@@ -299,9 +343,12 @@ def run_batch(
         write_report(
             report_path, episode_id, title, mode, False, source_desc, None,
             edl_paths, caption_files, broll_assets, outputs, qc_results,
-            chapters, warnings, blocked,
+            chapters, warnings, blocked, style_name=style_name, music_note=music_note,
         )
-        write_status(Path(status_path), episode_id, mode, False, outputs, qc_results, warnings, blocked)
+        write_status(
+            Path(status_path), episode_id, mode, False, outputs, qc_results,
+            warnings, blocked, style_name=style_name,
+        )
         print(f"[BLOCKED] Probe failed for {episode_id}. See {report_path}")
         return 0
 
@@ -346,6 +393,7 @@ def run_batch(
                     total_duration=duration,
                     profile_name=profile_name,
                     episode_id=episode_id,
+                    profile_override=silence_override,
                 )
                 if not sc_res["ok"]:
                     blocked.extend(sc_res["blocked"])
@@ -364,6 +412,7 @@ def run_batch(
                     profile_name=profile_name,
                     silences=[],
                     keep_intervals=keep_intervals,
+                    profile_override=silence_override,
                 )
                 edl_cache[profile_name] = {"ok": True, "keep_intervals": keep_intervals, "edl": edl}
                 if not edl_paths:
@@ -391,6 +440,7 @@ def run_batch(
             has_audio=has_audio,
             font_path=font_path,
             mode=mode,
+            video_grade=video_grade,
         )
         for w in ren_res["warnings"]:
             if w not in warnings:
@@ -407,6 +457,10 @@ def run_batch(
                 out_dir=ep_out_dir,
                 stem=f"{episode_id}_{profile_name}",
                 tmp_dir=Path(tmp_dir) / "captions",
+                max_words=int(cap_style["max_words_per_line"]),
+                font_size=int(cap_style["font_size"]),
+                active_color=str(cap_style["highlight_color"]),
+                uppercase=bool(cap_style["uppercase"]),
             )
             captions_cache[profile_name] = cap_res
             warnings.extend(cap_res.get("warnings") or [])
@@ -437,12 +491,21 @@ def run_batch(
                 )
                 if not ov_res["ok"]:
                     blocked.extend(ov_res["blocked"])
-                    # Non-blocking fallback: preserve base concat MP4 so output isn't lost
                     shutil.copy2(base_target, out_file)
                     warnings.append(f"Used base concat output for {fmt} after overlay/caption failure.")
             else:
                 out_file.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(base_target, out_file)
+
+        # Optional background music mixing with sidechain ducking
+        if music_track and has_audio:
+            pre_music = Path(tmp_dir) / "segments" / fmt / "pre_music.mp4"
+            shutil.copy2(out_file, pre_music)
+            mix_res = render.mix_background_music(pre_music, music_track, out_file)
+            if not mix_res["ok"]:
+                blocked.extend(mix_res["blocked"])
+                shutil.copy2(pre_music, out_file)
+                warnings.append(f"Skipped music mix for {fmt} after FFmpeg error.")
 
         outputs.append({"format": fmt, "path": str(out_file), "status": "rendered"})
 
@@ -460,10 +523,13 @@ def run_batch(
     write_report(
         report_path, episode_id, title, mode, False, source_desc, probe_meta,
         edl_paths, caption_files, broll_assets, outputs, qc_results,
-        chapters, warnings, blocked,
+        chapters, warnings, blocked, style_name=style_name, music_note=music_note,
     )
-    write_status(Path(status_path), episode_id, mode, False, outputs, qc_results, warnings, blocked)
-    print(f"[DONE] ({mode}) Report: {report_path} | Blocked: {len(blocked)}")
+    write_status(
+        Path(status_path), episode_id, mode, False, outputs, qc_results,
+        warnings, blocked, style_name=style_name,
+    )
+    print(f"[DONE] ({mode}/{style_name}) Report: {report_path} | Blocked: {len(blocked)}")
     return 0
 
 
@@ -472,6 +538,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--spec", default="specs/episode_01.json", help="Path to episode spec JSON")
     parser.add_argument("--video-url", default="", help="Override source video URL (Google Drive or direct)")
     parser.add_argument("--local-path", default="", help="Override local source video path")
+    parser.add_argument(
+        "--style",
+        default="",
+        choices=["", *styles.STYLE_NAMES],
+        help="One-tap style preset override (lesson, motivational, emotional, update, conversation)",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Plan outputs and write report without rendering")
     return parser
 
@@ -483,6 +555,7 @@ def main(argv: list[str] | None = None) -> int:
         video_url=args.video_url,
         local_path=args.local_path,
         dry_run=args.dry_run,
+        style=args.style,
     )
 
 
