@@ -1,0 +1,32 @@
+{
+  "episode_id": "podcast_01",
+  "mode": "podcast",
+  "title": "Podcast Episode Template — Calm Decision Making",
+  "hook": "Long-form educational conversation with gentle pacing and broadcast-ready voice mastering.",
+  "disclaimer": "",
+  "source": {
+    "local_path": "inbox/podcast_01_raw.mp4",
+    "video_url": ""
+  },
+  "target_formats": [
+    "yt_talk",
+    "reel_9x16",
+    "yt_short"
+  ],
+  "chart_crop": "blur_bg_pad",
+  "chapters": [
+    {
+      "start": 0.0,
+      "label": "Introduction"
+    },
+    {
+      "start": 120.0,
+      "label": "Core Discussion"
+    },
+    {
+      "start": 600.0,
+      "label": "Audience Q&A & Takeaways"
+    }
+  ],
+  "broll_cues": []
+}

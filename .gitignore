@@ -26,6 +26,10 @@ out/*.mkv
 out/**/*.mkv
 out/*.webm
 out/**/*.webm
+out/*.png
+out/**/*.png
+out/**/*.srt
+out/**/*.ass
 !out/.gitkeep
 !out/*_REPORT.md
 

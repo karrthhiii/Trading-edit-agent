@@ -1,13 +1,17 @@
-"""Unit tests for the ₹0 / $0 cloud-only trading video-editing pipeline."""
+"""Unit tests for the ₹0 / $0 cloud-only trading & podcast video-editing pipeline."""
 
 from __future__ import annotations
 
 import json
+import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from pipeline import ingest, render, silence_cut
+import run_batch
+from pipeline import broll, captions, ingest, qc, render, silence_cut
 
 
 class TestIngest(unittest.TestCase):
@@ -76,6 +80,11 @@ class TestSilenceCut(unittest.TestCase):
         self.assertEqual(yt["noise_db"], -35.0)
         self.assertEqual(yt["min_silence"], 0.70)
         self.assertEqual(yt["pad"], 0.15)
+
+        pod = silence_cut.get_profile("podcast")
+        self.assertEqual(pod["noise_db"], -36.0)
+        self.assertEqual(pod["min_silence"], 1.2)
+        self.assertEqual(pod["pad"], 0.20)
 
     def test_parse_silencedetect_log(self) -> None:
         log = """
@@ -170,6 +179,216 @@ class TestRenderBuilders(unittest.TestCase):
         self.assertIn("-f", concat_cmd)
         self.assertIn("concat", concat_cmd)
         self.assertIn("+faststart", concat_cmd)
+
+    def test_podcast_mode_audio_and_blank_disclaimer(self) -> None:
+        cmd, warnings = render.build_segment_cmd(
+            source_path="tmp/pod.mp4",
+            start=0.0,
+            end=5.0,
+            out_segment_path="tmp/seg.mp4",
+            format_name="yt_talk",
+            disclaimer="",
+            font_path=None,
+            has_audio=True,
+            mode="podcast",
+        )
+        self.assertEqual(warnings, [])
+        joined = " ".join(cmd)
+        self.assertNotIn("drawtext=", joined)
+        self.assertIn(
+            "highpass=f=80,afftdn=nf=-25,acompressor=threshold=-18dB:ratio=3:attack=10:release=120,loudnorm=I=-16:TP=-1.5:LRA=11",
+            joined,
+        )
+
+    def test_post_overlay_cmd_with_broll_and_ass(self) -> None:
+        cmd = render.build_post_overlay_cmd(
+            base_video_path="tmp/base.mp4",
+            output_path="out/ep/final.mp4",
+            format_name="reel_9x16",
+            broll_overlays=[{"path": "tmp/broll.mp4", "start": 1.0, "duration": 2.0}],
+            ass_path="out/ep/ep_short_form.ass",
+            disclaimer="Educational commentary only. Not financial advice.",
+            font_path="/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        )
+        joined = " ".join(cmd)
+        self.assertIn("-filter_complex", joined)
+        self.assertIn("between(t,1.000,3.000)", joined)
+        self.assertIn("ass='out/ep/ep_short_form.ass'", joined)
+        self.assertIn("drawtext=", joined)
+        self.assertIn("-c:a copy", joined)
+
+
+class TestCaptions(unittest.TestCase):
+    def test_glossary_prompt_loads_trading_terms(self) -> None:
+        prompt = captions.load_glossary_prompt("config/trading_glossary.txt")
+        for term in ("XAUUSD", "ICT", "SMC", "FVG", "Order Block", "Liquidity Sweep", "SL", "TP", "R:R", "Breakeven"):
+            self.assertIn(term, prompt)
+
+    def test_phrase_chunking_and_srt_ass_safe_zones(self) -> None:
+        segments = [
+            {
+                "start": 0.0,
+                "end": 3.0,
+                "text": "Watch the XAUUSD FVG liquidity sweep before SL",
+                "words": [
+                    {"word": "Watch", "start": 0.0, "end": 0.3},
+                    {"word": "the", "start": 0.3, "end": 0.5},
+                    {"word": "XAUUSD", "start": 0.5, "end": 0.9},
+                    {"word": "FVG", "start": 0.9, "end": 1.3},
+                    {"word": "liquidity", "start": 1.3, "end": 1.8},
+                    {"word": "sweep", "start": 1.8, "end": 2.2},
+                    {"word": "before", "start": 2.2, "end": 2.6},
+                    {"word": "SL", "start": 2.6, "end": 3.0},
+                ],
+            }
+        ]
+        phrases = captions.group_segments_into_phrases(segments, max_words=4)
+        self.assertGreaterEqual(len(phrases), 2)
+        for p in phrases:
+            self.assertLessEqual(len(p["text"].split()), 5)
+
+        srt = captions.phrases_to_srt(phrases)
+        self.assertIn("00:00:00,000 -->", srt)
+        self.assertIn("XAUUSD", srt)
+
+        # Force tiny margins and confirm safe-zone clamping enforces bottom>=280, top>=180, sides>=70
+        ass = captions.phrases_to_ass(
+            phrases,
+            margin_left=10,
+            margin_right=20,
+            margin_top=50,
+            margin_bottom=100,
+        )
+        self.assertIn("PlayResX: 1080", ass)
+        self.assertIn("PlayResY: 1920", ass)
+        self.assertIn("SafeZone Top>=180 Bottom>=280 Left>=70 Right>=70", ass)
+        self.assertIn(",70,70,280,1", ass)
+        self.assertIn("Dialogue: 0,0:00:00.00,", ass)
+        self.assertIn(r"\c&H0000E5FF&", ass)
+
+    def test_missing_faster_whisper_returns_blocked(self) -> None:
+        with mock.patch.dict("sys.modules", {"faster_whisper": None}):
+            res = captions.generate_captions("tmp/missing.mp4", "out/ep", "ep_short_form")
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["blocked"][0]["stage"], "captions")
+
+
+class TestBroll(unittest.TestCase):
+    def test_24h_disk_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cpath = Path(td) / "item.json"
+            broll.save_cached_json(cpath, {"hits": [1, 2]})
+            self.assertEqual(broll.get_cached_json(cpath, ttl_seconds=60), {"hits": [1, 2]})
+            # Expire via synthetic future timestamp
+            self.assertIsNone(broll.get_cached_json(cpath, ttl_seconds=60, now=time.time() + 120))
+
+    def test_pixabay_prefers_vertical_for_shorts(self) -> None:
+        payload = {
+            "hits": [
+                {
+                    "id": 1,
+                    "user": "alice",
+                    "pageURL": "https://pixabay.com/videos/1",
+                    "videos": {"medium": {"url": "https://cdn/land.mp4", "width": 1280, "height": 720}},
+                },
+                {
+                    "id": 2,
+                    "user": "bob",
+                    "pageURL": "https://pixabay.com/videos/2",
+                    "videos": {"medium": {"url": "https://cdn/vert.mp4", "width": 720, "height": 1280}},
+                },
+            ]
+        }
+        chosen_vert = broll.select_pixabay_video(payload, prefer_vertical=True)
+        self.assertEqual(chosen_vert["url"], "https://cdn/vert.mp4")
+        chosen_land = broll.select_pixabay_video(payload, prefer_vertical=False)
+        self.assertEqual(chosen_land["url"], "https://cdn/land.mp4")
+
+    def test_broll_fallback_chain_local_to_slate(self) -> None:
+        cue = {"start": 1.0, "duration": 3.0, "query": "gold chart"}
+        with tempfile.TemporaryDirectory() as td:
+            inbox_dir = Path(td) / "inbox"
+            inbox_dir.mkdir()
+            local_clip = inbox_dir / "broll_gold_chart.mp4"
+            local_clip.write_bytes(b"fake-video")
+
+            # (a) local file wins
+            res_local = broll.resolve_cue(cue, inbox_dir=inbox_dir, work_dir=Path(td) / "w", env={})
+            self.assertEqual(res_local["source_type"], "local")
+            self.assertEqual(res_local["status"], "resolved")
+
+            # (b)->(c)->(d)->(e) fallback order when no local file exists
+            empty_inbox = Path(td) / "empty_inbox"
+            empty_inbox.mkdir()
+            with mock.patch.object(broll, "fetch_pixabay_broll", return_value=None) as m_pix, \
+                 mock.patch.object(broll, "fetch_coverr_broll", return_value=None) as m_cov, \
+                 mock.patch.object(broll, "fetch_cloudflare_flux_still", return_value=None) as m_cf, \
+                 mock.patch.object(broll, "_run_ffmpeg_cmd", return_value=(True, "")) as m_ff:
+                res_slate = broll.resolve_cue(
+                    cue,
+                    inbox_dir=empty_inbox,
+                    cache_dir=Path(td) / "cache",
+                    work_dir=Path(td) / "work",
+                    env={
+                        "PIXABAY_API_KEY": "p",
+                        "COVERR_API_KEY": "c",
+                        "CF_ACCOUNT_ID": "a",
+                        "CF_API_TOKEN": "t",
+                    },
+                )
+            m_pix.assert_called_once()
+            m_cov.assert_called_once()
+            m_cf.assert_called_once()
+            m_ff.assert_called_once()
+            self.assertEqual(res_slate["source_type"], "slate_card")
+            self.assertEqual(res_slate["status"], "resolved")
+
+    def test_ken_burns_and_slate_card_cmds(self) -> None:
+        kb = " ".join(broll.build_ken_burns_cmd("still.png", "out.mp4", duration=3.0, width=1080, height=1920))
+        self.assertIn("zoompan=", kb)
+        self.assertIn("1080x1920", kb)
+
+        slate = " ".join(
+            broll.build_slate_card_cmd("slate.mp4", "Chart Setup", duration=3.0, width=1080, height=1920, font_path="/tmp/f.ttf")
+        )
+        self.assertIn("color=c=0x0f172a:s=1080x1920", slate)
+        self.assertIn("drawtext=", slate)
+
+
+class TestQCAndPodcastChapters(unittest.TestCase):
+    def test_qc_command_builders_and_parsers(self) -> None:
+        self.assertIn("blackdetect=", " ".join(qc.build_blackdetect_cmd("a.mp4")))
+        self.assertIn("freezedetect=", " ".join(qc.build_freezedetect_cmd("a.mp4")))
+        self.assertIn("volumedetect", " ".join(qc.build_audio_check_cmd("a.mp4")))
+        preview_cmd = " ".join(qc.build_preview_sheet_cmd("a.mp4", "p.png", duration=4.0))
+        self.assertIn("tile=4x2", preview_cmd)
+
+        blacks = qc.parse_blackdetect_log("[blackdetect] black_start: 1.0 black_end: 1.6 black_duration: 0.6")
+        self.assertEqual(len(blacks), 1)
+        freezes = qc.parse_freezedetect_log("freeze_start: 0.5\nfreeze_duration: 2.5")
+        self.assertEqual(len(freezes), 1)
+        vol = qc.parse_volumedetect_log("mean_volume: -18.2 dB\nmax_volume: -1.5 dB")
+        self.assertEqual(vol["max_volume"], -1.5)
+
+    def test_qc_evaluation_pass_and_table(self) -> None:
+        meta = {"video_codec": "h264", "audio_codec": "aac", "width": 1080, "height": 1920, "duration": 3.2, "has_audio": True}
+        overall, checks = qc.evaluate_qc_checks("reel_9x16", meta, [], [], {"max_volume": -1.5}, expected_audio=True)
+        self.assertEqual(overall, "PASS")
+        self.assertTrue(all(c["status"] == "PASS" for c in checks))
+
+        table = "\n".join(
+            qc.format_qc_markdown_table(
+                [{"format": "reel_9x16", "overall": overall, "checks": checks, "probe": meta, "blacks": [], "freezes": [], "vol_stats": {"max_volume": -1.5}, "preview_path": "out/ep/p.png"}]
+            )
+        )
+        self.assertIn("| `reel_9x16` | **PASS** |", table)
+        self.assertIn("out/ep/p.png", table)
+
+    def test_format_youtube_chapters(self) -> None:
+        lines = run_batch.format_youtube_chapters(
+            [{"start": 0, "label": "Intro"}, {"start": 125, "label": "Topic"}, {"start": 3661, "label": "Wrap"}]
+        )
+        self.assertEqual(lines, ["00:00 Intro", "02:05 Topic", "1:01:01 Wrap"])
 
 
 if __name__ == "__main__":

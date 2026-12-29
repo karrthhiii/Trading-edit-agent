@@ -1,0 +1,12 @@
+# Domain terminology passed as initial prompt to faster-whisper
+# Strictly educational trading commentary terms (no P&L/win-rate claims)
+XAUUSD
+ICT
+SMC
+FVG
+Order Block
+Liquidity Sweep
+SL
+TP
+R:R
+Breakeven

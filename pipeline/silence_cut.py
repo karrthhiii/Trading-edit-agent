@@ -20,6 +20,11 @@ PROFILES: dict[str, dict[str, float]] = {
         "min_silence": 0.70,
         "pad": 0.15,
     },
+    "podcast": {
+        "noise_db": -36.0,
+        "min_silence": 1.2,
+        "pad": 0.20,
+    },
 }
 
 _SILENCE_START_RE = re.compile(r"silence_start:\s*([-+]?\d+(?:\.\d+)?)")

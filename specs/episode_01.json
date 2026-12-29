@@ -1,5 +1,6 @@
 {
   "episode_id": "episode_01",
+  "mode": "trading",
   "title": "Reading Market Structure Before the Open (Educational Breakdown)",
   "hook": "Here is how to map key support and resistance zones calmly before any session opens.",
   "disclaimer": "Educational commentary only. Not financial advice.",
@@ -29,9 +30,10 @@
   ],
   "broll_cues": [
     {
-      "start": 10.0,
-      "duration": 3.0,
-      "note": "Placeholder only — B-roll search not yet implemented"
+      "start": 1.0,
+      "duration": 2.0,
+      "query": "stock chart candlestick",
+      "note": "Educational market context cutaway"
     }
   ]
 }

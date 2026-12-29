@@ -1,6 +1,6 @@
-"""₹0 / $0 cloud-only batch video-editing pipeline (stdlib + FFmpeg + gdown)."""
+"""₹0 / $0 cloud-only batch video-editing pipeline (stdlib + FFmpeg + gdown + faster-whisper)."""
 
-from . import ingest, render, silence_cut
+from . import broll, captions, ingest, qc, render, silence_cut
 
-__all__ = ["ingest", "silence_cut", "render"]
-__version__ = "0.1.0"
+__all__ = ["ingest", "silence_cut", "captions", "broll", "render", "qc"]
+__version__ = "0.2.0"
