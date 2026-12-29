@@ -18,6 +18,48 @@ from pipeline import audio_clean, bgm, broll, captions, director, faces, ingest,
 DEFAULT_DISCLAIMER = "Educational commentary only. Not financial advice."
 FORMAT_CHOICES = ("reel_9x16", "yt_short", "yt_talk", "all")
 DEFAULT_FORMATS_ARG = "reel_9x16"
+MUSIC_BED_CHOICES = ("off", "on")
+DEFAULT_MUSIC_BED = "off"
+DEFAULT_STYLE_ARG = "lesson"
+
+
+def normalize_music_bed(value: str | None) -> str:
+    """Normalize --music-bed values (including YAML/boolean coercion) to 'off' or 'on'."""
+    raw = ("" if value is None else str(value)).strip().lower()
+    if raw in {"", "off", "false", "0", "no"}:
+        return "off"
+    if raw in {"on", "true", "1", "yes"}:
+        return "on"
+    raise ValueError(
+        f"Unsupported music_bed '{value}'. Expected 'off' or 'on' "
+        "(also accepts false/0/no or true/1/yes)."
+    )
+
+
+def _argparse_music_bed(value: str) -> str:
+    try:
+        return normalize_music_bed(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def normalize_style_arg(value: str | None) -> str:
+    """Normalize --style value, mapping empty string safely to default 'lesson'."""
+    raw = ("" if value is None else str(value)).strip().lower()
+    if not raw:
+        return DEFAULT_STYLE_ARG
+    if raw in styles.STYLE_NAMES:
+        return raw
+    raise ValueError(
+        f"Unsupported style '{value}'. Expected one of {list(styles.STYLE_NAMES)}."
+    )
+
+
+def _argparse_style(value: str) -> str:
+    try:
+        return normalize_style_arg(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
 def format_timing_line(timings: dict[str, float]) -> str:
@@ -380,9 +422,7 @@ def run_batch(
     cap_lang = captions.normalize_caption_language(caption_language)
     cap_font, cap_fonts_dir = captions.resolve_caption_font(cap_lang, prefer_bundled=True)
     clean_mode = audio_clean.normalize_audio_clean_mode(audio_clean_mode)
-    music_bed_mode = (music_bed or "off").strip().lower()
-    if music_bed_mode not in {"off", "on"}:
-        raise ValueError(f"Unsupported music_bed '{music_bed_mode}'. Expected 'on' or 'off'.")
+    music_bed_mode = normalize_music_bed(music_bed)
 
     title = str(spec.get("title", episode_id))
     force_disclaimer = bool(spec.get("force_disclaimer", False))
@@ -1094,9 +1134,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--local-path", default="", help="Override local source video path")
     parser.add_argument(
         "--style",
-        default="",
-        choices=["", *styles.STYLE_NAMES],
-        help="One-tap style preset override (lesson, motivational, emotional, update, conversation)",
+        type=_argparse_style,
+        default=None,
+        choices=list(styles.STYLE_NAMES),
+        help="One-tap style preset override (lesson, motivational, emotional, update, conversation; empty defaults to lesson)",
     )
     parser.add_argument(
         "--formats",
@@ -1133,9 +1174,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--music-bed",
-        default="off",
-        choices=["off", "on"],
-        help="Enable procedural 48kHz NumPy background music bed when assets/music/<style>/ is empty (default: off)",
+        type=_argparse_music_bed,
+        default=DEFAULT_MUSIC_BED,
+        choices=list(MUSIC_BED_CHOICES),
+        help="Enable procedural 48kHz NumPy background music bed when assets/music/<style>/ is empty (default: off; accepts off/on or false/true)",
     )
     parser.add_argument(
         "--bpm",
@@ -1159,7 +1201,7 @@ def main(argv: list[str] | None = None) -> int:
         video_url=args.video_url,
         local_path=args.local_path,
         dry_run=args.dry_run,
-        style=args.style,
+        style=args.style or "",
         formats=args.formats,
         caption_language=args.caption_language,
         use_spec_broll=args.use_spec_broll,

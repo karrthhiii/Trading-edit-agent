@@ -1522,6 +1522,121 @@ class TestPhase1ReelKit(unittest.TestCase):
         for flag in ("audio_clean_mode:", "music_bed:", "whisper_chunks:", "--audio-clean-mode", "--music-bed", "--whisper-chunks"):
             self.assertIn(flag, wf)
 
+    def test_music_bed_and_style_normalization(self) -> None:
+        import io
+        from contextlib import redirect_stderr
+
+        parser = run_batch.build_parser()
+        for raw, expected in (
+            ("off", "off"),
+            ("OFF", "off"),
+            ("on", "on"),
+            ("ON", "on"),
+            ("false", "off"),
+            ("FALSE", "off"),
+            ("0", "off"),
+            ("no", "off"),
+            ("", "off"),
+            ("true", "on"),
+            ("True", "on"),
+            ("1", "on"),
+            ("yes", "on"),
+        ):
+            args = parser.parse_args(["--music-bed", raw])
+            self.assertEqual(args.music_bed, expected, f"--music-bed {raw!r} -> {args.music_bed!r}")
+            self.assertEqual(run_batch.normalize_music_bed(raw), expected)
+
+        for bad in ("maybe", "loud", "2", "disabled"):
+            with self.assertRaises(ValueError):
+                run_batch.normalize_music_bed(bad)
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+                parser.parse_args(["--music-bed", bad])
+            self.assertEqual(ctx.exception.code, 2)
+
+        # --style omits empty choice from usage/help, normalizes "" -> "lesson", keeps omitted as None
+        usage = parser.format_usage()
+        self.assertIn("{lesson,motivational,emotional,update,conversation}", usage)
+        self.assertNotIn("{,lesson", usage)
+        self.assertIsNone(parser.parse_args([]).style)
+        self.assertEqual(parser.parse_args(["--style", ""]).style, "lesson")
+        self.assertEqual(parser.parse_args(["--style", " Motivational "]).style, "motivational")
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+            parser.parse_args(["--style", "bogus"])
+        self.assertEqual(ctx.exception.code, 2)
+
+    def test_workflow_inputs_aligned_with_run_batch_parser(self) -> None:
+        wf_text = Path(".github/workflows/edit_batch.yml").read_text(encoding="utf-8")
+        lines = wf_text.splitlines()
+        inputs: dict[str, dict[str, object]] = {}
+        in_inputs = False
+        current_key: str | None = None
+        in_options = False
+        yaml11_bools = {"on", "off", "yes", "no", "true", "false", "y", "n"}
+
+        for line in lines:
+            if not in_inputs:
+                if line.strip() == "inputs:":
+                    in_inputs = True
+                continue
+            if line and not line.startswith(" "):
+                break
+            if line.startswith("jobs:"):
+                break
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            indent = len(line) - len(line.lstrip(" "))
+            if indent == 6 and stripped.endswith(":"):
+                current_key = stripped[:-1]
+                inputs[current_key] = {"options": [], "raw_options": []}
+                in_options = False
+            elif current_key and indent == 8:
+                in_options = False
+                if stripped == "options:":
+                    in_options = True
+                elif ":" in stripped:
+                    k, v = stripped.split(":", 1)
+                    raw_v = v.strip()
+                    clean_v = raw_v[1:-1] if len(raw_v) >= 2 and raw_v[0] == raw_v[-1] and raw_v[0] in {'"', "'"} else raw_v
+                    inputs[current_key][k.strip()] = clean_v
+            elif current_key and in_options and indent == 10 and stripped.startswith("- "):
+                raw_opt = stripped[2:].strip()
+                is_quoted = len(raw_opt) >= 2 and raw_opt[0] == raw_opt[-1] and raw_opt[0] in {'"', "'"}
+                clean_opt = raw_opt[1:-1] if is_quoted else raw_opt
+                inputs[current_key]["options"].append(clean_opt)  # type: ignore[union-attr]
+                inputs[current_key]["raw_options"].append((raw_opt, is_quoted, clean_opt))  # type: ignore[union-attr]
+
+        flag_map = {
+            "music_bed": "--music-bed",
+            "audio_clean_mode": "--audio-clean-mode",
+            "style": "--style",
+            "formats": "--formats",
+            "caption_language": "--caption-language",
+        }
+        parser = run_batch.build_parser()
+        for wf_key, cli_flag in flag_map.items():
+            self.assertIn(wf_key, inputs, f"Missing workflow input '{wf_key}'")
+            entry = inputs[wf_key]
+            default_val = str(entry.get("default", ""))
+            options = list(entry.get("options", []))  # type: ignore[arg-type]
+            raw_options = list(entry.get("raw_options", []))  # type: ignore[arg-type]
+            self.assertTrue(options, f"Expected choice options for '{wf_key}'")
+            self.assertIn(default_val, options, f"Default {default_val!r} not in options {options!r} for '{wf_key}'")
+            for raw_opt, is_quoted, clean_opt in raw_options:
+                if clean_opt.lower() in yaml11_bools:
+                    self.assertTrue(
+                        is_quoted,
+                        f"Workflow option {raw_opt!r} for '{wf_key}' must be quoted to avoid YAML 1.1 bool coercion",
+                    )
+            parsed_default = parser.parse_args([cli_flag, default_val])
+            self.assertEqual(getattr(parsed_default, wf_key), default_val)
+            for opt in options:
+                parsed_opt = parser.parse_args([cli_flag, str(opt)])
+                self.assertEqual(getattr(parsed_opt, wf_key), str(opt))
+
+        self.assertIn("${MUSIC_BED:-off}", wf_text)
+        self.assertNotIn("${MUSIC_BED:-false}", wf_text)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -67,8 +67,8 @@ on:
         default: "off"
         type: choice
         options:
-          - off
-          - on
+          - "off"
+          - "on"
       whisper_chunks:
         description: "Use 4.0s overlapping chunk transcription for code-switched Tanglish"
         required: false
@@ -170,18 +170,31 @@ jobs:
           PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
           COVERR_API_KEY: ${{ secrets.COVERR_API_KEY }}
         run: |
-          STYLE_ARG="${STYLE:-lesson}"
-          FORMATS_ARG="${FORMATS:-reel_9x16}"
-          LANG_ARG="${CAPTION_LANGUAGE:-tanglish}"
-          AUDIO_ARG="${AUDIO_CLEAN_MODE:-light}"
-          MUSIC_ARG="${MUSIC_BED:-off}"
+          SPEC_ARG="${SPEC_PATH:-specs/episode_01.json}"
+          STYLE_ARG="$(printf '%s' "${STYLE:-lesson}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+          STYLE_ARG="${STYLE_ARG:-lesson}"
+          FORMATS_ARG="$(printf '%s' "${FORMATS:-reel_9x16}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+          FORMATS_ARG="${FORMATS_ARG:-reel_9x16}"
+          LANG_ARG="$(printf '%s' "${CAPTION_LANGUAGE:-tanglish}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+          LANG_ARG="${LANG_ARG:-tanglish}"
+          AUDIO_ARG="$(printf '%s' "${AUDIO_CLEAN_MODE:-light}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+          AUDIO_ARG="${AUDIO_ARG:-light}"
+          MUSIC_RAW="$(printf '%s' "${MUSIC_BED:-off}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+          case "$MUSIC_RAW" in
+            ""|off|false|0|no) MUSIC_ARG="off" ;;
+            on|true|1|yes) MUSIC_ARG="on" ;;
+            *) MUSIC_ARG="$MUSIC_RAW" ;;
+          esac
           EXTRA_ARGS=()
-          if [ "$WHISPER_CHUNKS" = "true" ]; then
-            EXTRA_ARGS+=(--whisper-chunks)
-          fi
-          if [ "$SMOKE_TEST" = "true" ]; then
+          WHISPER_RAW="$(printf '%s' "${WHISPER_CHUNKS:-false}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+          case "$WHISPER_RAW" in
+            true|1|yes|on) EXTRA_ARGS+=(--whisper-chunks) ;;
+          esac
+          SMOKE_RAW="$(printf '%s' "${SMOKE_TEST:-false}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+          DRY_RAW="$(printf '%s' "${DRY_RUN:-false}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+          if [ "$SMOKE_RAW" = "true" ]; then
             python3 run_batch.py \
-              --spec "$SPEC_PATH" \
+              --spec "$SPEC_ARG" \
               --local-path tmp/smoke_raw.mp4 \
               --style "$STYLE_ARG" \
               --formats "$FORMATS_ARG" \
@@ -191,7 +204,7 @@ jobs:
               "${EXTRA_ARGS[@]}"
           else
             ARGS=(
-              --spec "$SPEC_PATH"
+              --spec "$SPEC_ARG"
               --style "$STYLE_ARG"
               --formats "$FORMATS_ARG"
               --caption-language "$LANG_ARG"
@@ -202,7 +215,7 @@ jobs:
             if [ -n "$VIDEO_URL" ]; then
               ARGS+=(--video-url "$VIDEO_URL")
             fi
-            if [ "$DRY_RUN" = "true" ]; then
+            if [ "$DRY_RAW" = "true" ]; then
               ARGS+=(--dry-run)
             fi
             python3 run_batch.py "${ARGS[@]}"

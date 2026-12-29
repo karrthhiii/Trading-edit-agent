@@ -24,9 +24,9 @@ Active Phase: Phase 1 Complete (Branded OFL Fonts, Studio Audio Clean, 10 ms RMS
 - [x] Zero-cost B-roll & AI visuals: `pipeline/broll.py` + `pipeline/visual_generator.py` (near-black PNG rejection, no blue slate cards)
 - [x] Renderer: `pipeline/render.py` (Phase 1 polish chain, `48000 Hz` AAC output everywhere, `amix normalize=0`, `sidechaincompress` ducking with fallback, hair-safe static `crop+scale` zooms wired to `faces.py`, `25ms` `afade`, CFR 30 fps, CI `superfast` / local `veryfast`, bundled `fontsdir`, 2.5s hook pill, `#F5B700` progress bar, 6-SFX `adelay` mix)
 - [x] Automated QC & preflight: `pipeline/qc.py` (`ffprobe` `h264`/`1080x1920`/`30fps`/`aac`/`48000 Hz`, `duration_delta <= 0.25s`, `loudnorm` JSON `-15.0..-13.0 LUFS` & `<= -1.5 dBTP`, `blackdetect`, `freezedetect`, IG Reels safe zones `SAFE_TOP=270`/`GUIDE_Y=1480`/`ICONS_X=920`/`ICONS_Y=1220`, caption overlaps/read-time/`tanglish` Tamil-leak/line-wrap, SFX proximity `0.4s`, `CHECK X pass, Y warn, Z fail` summary, 4x2 PNG contact sheets)
-- [x] Batch orchestrator & workflow: `run_batch.py` + `.github/workflows/edit_batch.yml` (optional `audio_clean_mode`, `music_bed`, `whisper_chunks` inputs with fast clean defaults; `--ab-audio`, `--detect-retakes`, `--bpm` CLI flags)
+- [x] Batch orchestrator & workflow: `run_batch.py` + `.github/workflows/edit_batch.yml` (quoted `"off"`/`"on"` YAML 1.1 `music_bed` options, normalized shell input bindings, `normalize_music_bed()` accepting `off`/`on` plus `false`/`0`/`no`/`""`/`true`/`1`/`yes`, `normalize_style_arg()` removing empty `""` from `--style` usage while keeping omitted `None` for podcast specs; `--ab-audio`, `--detect-retakes`, `--bpm` CLI flags)
 - [x] Global agent skills audit: `SKILLS_AUDIT.md` (10 video-editing skills in `~/.gemini/config/skills/` incl. 13 Remotion sub-skills)
-- [x] Unit tests: `tests/test_pipeline.py` (59/59 passing locally and under `CI=true`)
+- [x] Unit tests: `tests/test_pipeline.py` (61/61 passing locally and under `CI=true`, incl. workflow-to-CLI alignment guard test)
 - [x] Handoff log: `UPDATE.md` (repo + user-facing artifact)
 
 ## Next Recommended Action
