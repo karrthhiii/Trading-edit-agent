@@ -209,7 +209,10 @@ class TestRenderBuilders(unittest.TestCase):
         self.assertIn("setpts=PTS-STARTPTS", joined)
         self.assertIn("-fps_mode cfr -r 30", joined)
         self.assertIn("-c:a aac -b:a 192k", joined)
-        self.assertIn("-c:v libx264 -preset veryfast -crf 22 -pix_fmt yuv420p -movflags +faststart", joined)
+        self.assertIn(
+            f"-c:v libx264 -preset {render.get_x264_preset()} -crf 22 -pix_fmt yuv420p -movflags +faststart",
+            joined,
+        )
 
         concat_cmd = render.build_concat_cmd("tmp/segments/yt_talk/concat_list.txt", "out/ep/out.mp4")
         self.assertIn("-fflags", concat_cmd)
@@ -1242,6 +1245,8 @@ class TestCoreFourFixes(unittest.TestCase):
 
         with mock.patch.dict("os.environ", {"CI": "true"}):
             self.assertEqual(render.get_x264_preset(), "superfast")
+        with mock.patch.dict("os.environ", {k: v for k, v in __import__("os").environ.items() if k != "CI"}, clear=True):
+            self.assertEqual(render.get_x264_preset(), "veryfast")
         with mock.patch("pipeline.render._get_ffmpeg_supported_filters", return_value={"highpass", "lowpass", "loudnorm"}):
             fallback_af = render.resolve_compatible_audio_filter(render.UNIVERSAL_AUDIO_FILTER, ffmpeg_bin="fake_ff")
         self.assertNotIn("afftdn", fallback_af)
